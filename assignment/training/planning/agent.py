@@ -87,9 +87,10 @@ class GoalPlanningAgent(LatentPolicyAgent):
     Call reset(goal_frames, init_frame, seed) per episode and step(frame) every STRIDE steps.
     """
 
-    def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, **kwargs):
+    def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, scoring='endpoint', **kwargs):
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
+        self.scoring = scoring
         self.goals = None
 
     def reset(self, goal_frames=None, init_frame=None, seed=None):
@@ -123,7 +124,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         ctx = self.encoder.cfg.context
         self.frames = (self.frames+[z])[-ctx:]
         self.history = (self.history+[(z-self.z_mean)/self.z_std])[-self.policy.cfg.context:]
-        goal = self.goals[self.goal_index(z)]
+        self.goal_index(z)
         if not self.queue:
             pctx = [self.history[0]]*(self.policy.cfg.context-len(self.history))+self.history
             n = self.candidates
@@ -138,10 +139,98 @@ class GoalPlanningAgent(LatentPolicyAgent):
                 with self._autocast():
                     pred = self.encoder.rollout(torch.stack(self.frames)[None].expand(n, -1, -1),
                                                 self.encoder.action_encoder(acts), self.generate)
-                self.last_distance = (pred[:, -1].float()-goal).square().sum(-1)
+                if self.scoring == 'forward':
+                    remaining = self.goals[self.index:]
+                    d = (pred.float()[:, :, None] - remaining[None, None]).square().sum(-1)
+                    self.last_distance = d.min(dim=2).values.min(dim=1).values
+                else:
+                    self.last_distance = (pred[:, -1].float()-self.goals[self.index]).square().sum(-1)
                 best = int(self.last_distance.argmin())
             raw = np.clip(blocks[best, :self.execute].cpu().numpy()*self.a_std+self.a_mean, -1, 1)
             self.queue = list(raw.reshape(-1, STRIDE, RAW_ACTION_DIM))
         block = self.queue.pop(0)
         self.executed.append(torch.from_numpy((block.reshape(-1)-self.a_mean)/self.a_std).to(self.device))
+        return block
+
+
+class CEMGoalPlanningAgent(GoalPlanningAgent):
+    """Goal planner using CEM in action space with policy-seeded initialization.
+
+    Round 1: sample N action chunks from the diffusion policy, score via the
+    world model, select the top-K elite.
+    Rounds 2+: fit a diagonal Gaussian to the elite actions, sample N candidates
+    from it, score, select new elite.
+    After all rounds: execute the best candidate seen across every round.
+
+    The policy is used only in round 1 to seed the search in a physically
+    plausible region of the 2000-D action space.  Subsequent rounds do standard
+    CEM without the ODE, so there is no N(0,1) constraint.
+    """
+
+    def __init__(self, policy_path, device='cuda', candidates=16, tau=.25,
+                 cem_elite=6, cem_iters=3, resample_noise=0.15, **kwargs):
+        super().__init__(policy_path, device, candidates=candidates, tau=tau, **kwargs)
+        self.cem_elite = cem_elite
+        self.cem_iters = cem_iters
+
+    def _score_blocks(self, blocks, n):
+        """World-model rollout scoring of action blocks."""
+        past = self.executed[len(self.executed) - len(self.frames) + 1:] if len(self.frames) > 1 else []
+        acts = torch.cat([torch.stack(past)[None].expand(n, -1, -1), blocks], 1) if past else blocks
+        wm_frames = torch.stack(self.frames)[None].expand(n, -1, -1)
+        with self._autocast():
+            pred = self.encoder.rollout(wm_frames, self.encoder.action_encoder(acts), self.generate)
+        if self.scoring == 'forward':
+            remaining = self.goals[self.index:]
+            d = (pred.float()[:, :, None] - remaining[None, None]).square().sum(-1)
+            return d.min(dim=2).values.min(dim=1).values
+        return (pred[:, -1].float() - self.goals[self.index]).square().sum(-1)
+
+    @torch.no_grad()
+    def step(self, frame):
+        if self.goals is None:
+            raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
+        z = self._encode(frame[None])[0]
+        ctx = self.encoder.cfg.context
+        self.frames = (self.frames + [z])[-ctx:]
+        self.history = (self.history + [(z - self.z_mean) / self.z_std])[-self.policy.cfg.context:]
+        self.goal_index(z)
+
+        if not self.queue:
+            n = self.candidates
+            pctx = [self.history[0]] * (self.policy.cfg.context - len(self.history)) + self.history
+            z_ctx = torch.stack(pctx)[None].expand(n, -1, -1)
+
+            best_score = float('inf')
+            best_actions = None
+            mean = std = None
+
+            for it in range(self.cem_iters):
+                if it == 0:
+                    blocks = self.policy.sample(z_ctx, self.generate, self.n_steps,
+                                                self.lag, self.generator)
+                else:
+                    blocks = mean + std * torch.randn(
+                        n, *mean.shape, device=self.device, generator=self.generator)
+
+                scores = self._score_blocks(blocks, n)
+
+                iter_best = int(scores.argmin())
+                if scores[iter_best].item() < best_score:
+                    best_score = scores[iter_best].item()
+                    best_actions = blocks[iter_best]
+
+                if it < self.cem_iters - 1:
+                    k = min(self.cem_elite, n)
+                    _, elite_idx = scores.topk(k, largest=False)
+                    elite = blocks[elite_idx]
+                    mean = elite.mean(0)
+                    std = elite.std(0).clamp(min=0.01)
+
+            self.last_distance = scores
+            raw = np.clip(best_actions[:self.execute].cpu().numpy() * self.a_std + self.a_mean, -1, 1)
+            self.queue = list(raw.reshape(-1, STRIDE, RAW_ACTION_DIM))
+
+        block = self.queue.pop(0)
+        self.executed.append(torch.from_numpy((block.reshape(-1) - self.a_mean) / self.a_std).to(self.device))
         return block

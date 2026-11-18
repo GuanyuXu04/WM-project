@@ -8,7 +8,7 @@ from collections import Counter
 import json
 import multiprocessing as mp
 import os
-from concurrent.futures import ProcessPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 import subprocess
 import time
@@ -51,14 +51,18 @@ def make_agent(kind, checkpoint, world_model, config):
     key = (kind, checkpoint, world_model, json.dumps(config, sort_keys=True))
     if key not in _worker:
         _worker.clear()
-        from assignment.training.planning.agent import GoalPlanningAgent, LatentPolicyAgent
+        from assignment.training.planning.agent import CEMGoalPlanningAgent, GoalPlanningAgent, LatentPolicyAgent
         kwargs = dict(config)
         if world_model:
             kwargs.setdefault('world_model', world_model)
         if kind == 'df':
             _worker[key] = LatentPolicyAgent(checkpoint, 'cuda', **kwargs)
-        elif kind == 'goal':
+        elif kind in ('goal', 'goal-fwd'):
+            kwargs['scoring'] = 'forward' if kind == 'goal-fwd' else 'endpoint'
             _worker[key] = GoalPlanningAgent(checkpoint, 'cuda', **kwargs)
+        elif kind in ('cem', 'cem-fwd'):
+            kwargs['scoring'] = 'forward' if kind == 'cem-fwd' else 'endpoint'
+            _worker[key] = CEMGoalPlanningAgent(checkpoint, 'cuda', **kwargs)
         else:
             raise ValueError(kind)
     return _worker[key]
@@ -84,7 +88,7 @@ def run_episode(job):
     agent = make_agent(kind, checkpoint, world_model, config)
     episode_seed = seed + 1_000_000 * sample_seed
     goal_frames = None
-    if kind == 'goal':
+    if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd'):
         goal_frames, init_frame = scene_goal_frames(goals, seed)
         agent.reset(goal_frames, init_frame, episode_seed)
     else:
@@ -124,7 +128,7 @@ def run_episode(job):
         from assignment.training.data.recording import write_video
         Path(video).parent.mkdir(parents=True, exist_ok=True)
         write_video(Path(video), [f[None] for f in frames], STRIDE)
-    goal_info = dict(goal_index=agent.index, goals=len(goal_frames)) if kind == 'goal' else {}
+    goal_info = dict(goal_index=agent.index, goals=len(goal_frames)) if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd') else {}
     return dict(scene_seed=seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
                 final_count=int(info.get('count', 0)), first_placement_step=first_placement,
                 ground_falls=int(ground), grasp_steps=int(touched), lifted_steps=int(lifted),
@@ -151,9 +155,13 @@ def summarize(results, target):
 def build_agent_config(args):
     """Build agent kwargs from CLI args, including only params relevant to the kind."""
     config = {}
-    if args.kind == 'goal':
+    if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd'):
         config['candidates'] = args.candidates
         config['tau'] = args.tau
+    if args.kind in ('cem', 'cem-fwd'):
+        config['cem_elite'] = args.cem_elite
+        config['cem_iters'] = args.cem_iters
+        config['resample_noise'] = args.resample_noise
     if args.generate is not None:
         config['generate'] = args.generate
     config['execute'] = args.execute
@@ -161,30 +169,40 @@ def build_agent_config(args):
     return config
 
 
-def write_detail(out_dir, per_seed_results):
-    with open(out_dir / 'detail.txt', 'w') as f:
-        multi = len(per_seed_results) > 1
-        if multi:
-            f.write(f'{"scene_seed":>12}  {"sample_seed":>11}  {"max_placed":>10}\n')
-            f.write(f'{"-" * 12}  {"-" * 11}  {"-" * 10}\n')
-            for ss, results in per_seed_results.items():
-                for r in results:
-                    f.write(f'{r["scene_seed"]:>12}  {ss:>11}  {r["max_placed"]:>10}\n')
+def fmt_eta(seconds):
+    if seconds < 60:
+        return f'{int(seconds)}s'
+    if seconds < 3600:
+        return f'{int(seconds // 60)}m{int(seconds % 60):02d}s'
+    return f'{int(seconds // 3600)}h{int(seconds % 3600 // 60):02d}m'
+
+
+def save_outputs(out_dir, per_seed_results, target, kind, agent_config, seeds, task, interrupted=False):
+    """Write result.txt and report.json from whatever results have been collected."""
+    sample_seeds = list(per_seed_results.keys())
+    seed_summaries = []
+    for ss in sample_seeds:
+        results = [r for r in per_seed_results[ss] if r is not None]
+        if results:
+            seed_summaries.append(summarize(results, target))
         else:
-            f.write(f'{"scene_seed":>12}  {"max_placed":>10}\n')
-            f.write(f'{"-" * 12}  {"-" * 10}\n')
-            for results in per_seed_results.values():
-                for r in results:
-                    f.write(f'{r["scene_seed"]:>12}  {r["max_placed"]:>10}\n')
+            seed_summaries.append(None)
 
+    all_results = [r for results in per_seed_results.values() for r in results if r is not None]
+    if not all_results:
+        return
+    overall = summarize(all_results, target)
 
-def write_result(out_dir, seed_summaries, overall_summary, target, sample_seeds):
     header = f'{"seed":>6}  {"episodes":>8}  {">=1":>6}  {">=2":>6}  {">=3":>6}  {"4":>6}  {"Grasp":>6}  {"mean_box":>8}'
     sep = '-' * len(header)
     with open(out_dir / 'result.txt', 'w') as f:
+        if interrupted:
+            f.write('# PARTIAL (interrupted)\n')
         f.write(header + '\n')
         f.write(sep + '\n')
         for ss, summ in zip(sample_seeds, seed_summaries):
+            if summ is None:
+                continue
             r = summ['reached']
             f.write(f'{ss:>6}  {summ["episodes"]:>8}  '
                     f'{r["placed>=1"]:>6.3f}  '
@@ -194,15 +212,25 @@ def write_result(out_dir, seed_summaries, overall_summary, target, sample_seeds)
                     f'{summ["grasped"]:>6.3f}  '
                     f'{summ["mean_max_placed"]:>8.3f}\n')
         if len(sample_seeds) > 1:
-            r = overall_summary['reached']
+            r = overall['reached']
             f.write(sep + '\n')
-            f.write(f'{"all":>6}  {overall_summary["episodes"]:>8}  '
+            f.write(f'{"all":>6}  {overall["episodes"]:>8}  '
                     f'{r["placed>=1"]:>6.3f}  '
                     f'{r["placed>=2"]:>6.3f}  '
                     f'{r["placed>=3"]:>6.3f}  '
                     f'{r[f"placed>={target}"]:>6.3f}  '
-                    f'{overall_summary["grasped"]:>6.3f}  '
-                    f'{overall_summary["mean_max_placed"]:>8.3f}\n')
+                    f'{overall["grasped"]:>6.3f}  '
+                    f'{overall["mean_max_placed"]:>8.3f}\n')
+
+    report = dict(
+        commit=code_version(), kind=kind, config=agent_config,
+        seeds=[seeds[0], seeds[-1]] if seeds else [], task=task,
+        interrupted=interrupted,
+        summary=overall,
+        seed_summaries=[s for s in seed_summaries if s is not None],
+        episodes=all_results,
+    )
+    (out_dir / 'report.json').write_text(json.dumps(report, indent=1))
 
 
 def main():
@@ -213,12 +241,15 @@ def main():
     p.add_argument('--world-model', type=Path, default=DEFAULT_WORLD_MODEL)
     p.add_argument('--goals', type=Path, default=DEFAULT_GOALS)
 
-    p.add_argument('--kind', choices=('df', 'goal'), default='goal')
-    p.add_argument('--candidates', type=int, default=16, help='Candidate chunks per replanning step (goal kind)')
+    p.add_argument('--kind', choices=('df', 'goal', 'cem', 'goal-fwd', 'cem-fwd'), default='goal')
+    p.add_argument('--candidates', type=int, default=16, help='Candidate chunks per replanning step (goal/cem kind)')
     p.add_argument('--execute', type=int, default=1, help='Blocks to execute per replanning step')
     p.add_argument('--generate', type=int, default=None, help='Blocks to generate per candidate (default: policy horizon)')
     p.add_argument('--n-steps', type=int, default=10, help='Diffusion sampling steps')
-    p.add_argument('--tau', type=float, default=0.25, help='Goal advancement threshold (goal kind)')
+    p.add_argument('--tau', type=float, default=0.25, help='Goal advancement threshold (goal/cem kind)')
+    p.add_argument('--cem-elite', type=int, default=6, help='Particles to keep per resampling step (cem kind)')
+    p.add_argument('--cem-iters', type=int, default=2, help='Intermediate resampling points during ODE (cem kind)')
+    p.add_argument('--resample-noise', type=float, default=0.15, help='Diversity noise scale after resampling (cem kind)')
 
     p.add_argument('--seed', type=int, nargs='+', default=[0], help='Sample seed(s)')
     p.add_argument('--episodes', type=int, default=100, help='Number of scenes')
@@ -233,14 +264,21 @@ def main():
     p.add_argument('--workers', type=int, default=8)
 
     args = p.parse_args()
-    if args.kind == 'goal' and not args.goals.exists():
+    if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd') and not args.goals.exists():
         p.error(f'--goals path does not exist: {args.goals}')
 
     out_dir = PROJECT_ROOT / 'planning_eval' / args.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # Save run config (future-proof: any new argparse arg is captured automatically)
-    run_config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
+    def _rel(v):
+        if isinstance(v, Path):
+            try:
+                return str(v.relative_to(PROJECT_ROOT))
+            except ValueError:
+                return str(v)
+        return v
+
+    run_config = {k: _rel(v) for k, v in vars(args).items()}
     run_config['commit'] = code_version()
     (out_dir / 'run_config.json').write_text(json.dumps(run_config, indent=2))
 
@@ -259,55 +297,83 @@ def main():
     task = dict(target_count=args.target_count, horizon=args.horizon, terminate_on_ground=False)
     agent_config = build_agent_config(args)
     wm = str(args.world_model) if args.world_model else None
-    goals_path = str(args.goals) if args.kind == 'goal' else None
+    goals_path = str(args.goals) if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd') else None
 
     ctx = mp.get_context('spawn')
     gpus = [int(g) for g in args.gpus.split(',')]
+    multi_seed = len(args.seed) > 1
+    target = args.target_count
 
     per_seed_results = {}
-    seed_summaries = []
+    interrupted = False
 
-    with ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=init_worker,
-                             initargs=(ctx.Value('i', 0), gpus)) as pool:
-        for si, sample_seed in enumerate(args.seed):
-            video_dir = out_dir / 'video'
-            record_video = (si == 0)
-            jobs = [(args.kind, str(args.checkpoint), wm, agent_config, s, task, args.resolution,
-                     str(video_dir / f'scene_{s}.mp4') if (record_video and i in video_indices) else None,
-                     goals_path, sample_seed)
-                    for i, s in enumerate(seeds)]
-            t0 = time.time()
-            results = list(pool.map(run_episode, jobs))
-            wall_s = round(time.time() - t0, 1)
+    try:
+        with ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=init_worker,
+                                 initargs=(ctx.Value('i', 0), gpus)) as pool:
+            for si, sample_seed in enumerate(args.seed):
+                video_dir = out_dir / 'video'
+                record_video = (si == 0)
+                jobs = [(args.kind, str(args.checkpoint), wm, agent_config, s, task, args.resolution,
+                         str(video_dir / f'scene_{s}.mp4') if (record_video and i in video_indices) else None,
+                         goals_path, sample_seed)
+                        for i, s in enumerate(seeds)]
 
-            per_seed_results[sample_seed] = results
-            summ = summarize(results, args.target_count)
-            seed_summaries.append(summ)
+                futures = {pool.submit(run_episode, job): i for i, job in enumerate(jobs)}
+                results = [None] * len(jobs)
+                placed_so_far, grasp_so_far, done = [], 0, 0
+                total = len(jobs)
+                t0 = time.time()
 
-            print(f'seed={sample_seed}  episodes={summ["episodes"]}  '
-                  f'>=1={summ["reached"]["placed>=1"]:.3f}  '
-                  f'>=2={summ["reached"]["placed>=2"]:.3f}  '
-                  f'>=3={summ["reached"]["placed>=3"]:.3f}  '
-                  f'4={summ["reached"][f"placed>={args.target_count}"]:.3f}  '
-                  f'Grasp={summ["grasped"]:.3f}  '
-                  f'mean_box={summ["mean_max_placed"]:.3f}  '
-                  f'wall={wall_s}s', flush=True)
+                if multi_seed:
+                    print(f'\n--- seed {sample_seed} ---', flush=True)
 
-    all_results = [r for results in per_seed_results.values() for r in results]
-    overall = summarize(all_results, args.target_count)
+                for future in as_completed(futures):
+                    r = future.result()
+                    results[futures[future]] = r
+                    done += 1
+                    placed_so_far.append(r['max_placed'])
+                    grasp_so_far += (r['grasp_steps'] > 0)
 
-    write_detail(out_dir, per_seed_results)
-    write_result(out_dir, seed_summaries, overall, args.target_count, args.seed)
+                    ge1 = sum(p >= 1 for p in placed_so_far) / done
+                    ge2 = sum(p >= 2 for p in placed_so_far) / done
+                    ge3 = sum(p >= 3 for p in placed_so_far) / done
+                    eq4 = sum(p >= target for p in placed_so_far) / done
+                    grasp = grasp_so_far / done
+                    mean = sum(placed_so_far) / done
 
-    report = dict(
-        commit=code_version(), kind=args.kind, config=agent_config,
-        seeds=[seeds[0], seeds[-1]], task=task,
-        summary=overall, seed_summaries=seed_summaries,
-        episodes=all_results,
-    )
-    (out_dir / 'report.json').write_text(json.dumps(report, indent=1))
+                    elapsed = time.time() - t0
+                    eta = elapsed / done * (total - done)
 
-    print(f'\nResults saved to {out_dir}')
+                    print(f'[{done:>{len(str(total))}}/{total}] '
+                          f'scene={r["scene_seed"]}  placed={r["max_placed"]}  '
+                          f'>=1 {ge1:.3f}  >=2 {ge2:.3f}  >=3 {ge3:.3f}  4 {eq4:.3f}  '
+                          f'G {grasp:.3f}  mean {mean:.2f}  '
+                          f'ETA {fmt_eta(eta)}', flush=True)
+
+                per_seed_results[sample_seed] = results
+                wall_s = round(time.time() - t0, 1)
+                completed = [r for r in results if r is not None]
+                summ = summarize(completed, target)
+
+                print(f'seed={sample_seed} done  '
+                      f'>=1={summ["reached"]["placed>=1"]:.3f}  '
+                      f'>=2={summ["reached"]["placed>=2"]:.3f}  '
+                      f'>=3={summ["reached"]["placed>=3"]:.3f}  '
+                      f'4={summ["reached"][f"placed>={target}"]:.3f}  '
+                      f'Grasp={summ["grasped"]:.3f}  '
+                      f'mean_box={summ["mean_max_placed"]:.3f}  '
+                      f'wall={wall_s}s', flush=True)
+
+    except KeyboardInterrupt:
+        interrupted = True
+        print('\n\nInterrupted — saving partial results...', flush=True)
+        for f in futures:
+            f.cancel()
+
+    finally:
+        save_outputs(out_dir, per_seed_results, target, args.kind, agent_config, seeds, task, interrupted)
+        tag = ' (PARTIAL)' if interrupted else ''
+        print(f'\nResults{tag} saved to {out_dir}')
 
 
 if __name__ == '__main__':
