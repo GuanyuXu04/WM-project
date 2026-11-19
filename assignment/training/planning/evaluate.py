@@ -51,7 +51,10 @@ def make_agent(kind, checkpoint, world_model, config):
     key = (kind, checkpoint, world_model, json.dumps(config, sort_keys=True))
     if key not in _worker:
         _worker.clear()
-        from assignment.training.planning.agent import CEMGoalPlanningAgent, GoalPlanningAgent, LatentPolicyAgent
+        from assignment.training.planning.agent import (
+            CEMGoalPlanningAgent, DPSGoalAgent, GoalPlanningAgent,
+            LatentPolicyAgent, NoiseOptGoalAgent,
+        )
         kwargs = dict(config)
         if world_model:
             kwargs.setdefault('world_model', world_model)
@@ -63,6 +66,12 @@ def make_agent(kind, checkpoint, world_model, config):
         elif kind in ('cem', 'cem-fwd'):
             kwargs['scoring'] = 'forward' if kind == 'cem-fwd' else 'endpoint'
             _worker[key] = CEMGoalPlanningAgent(checkpoint, 'cuda', **kwargs)
+        elif kind in ('dps', 'dps-fwd'):
+            kwargs['scoring'] = 'forward' if kind == 'dps-fwd' else 'endpoint'
+            _worker[key] = DPSGoalAgent(checkpoint, 'cuda', **kwargs)
+        elif kind in ('nopt', 'nopt-fwd'):
+            kwargs['scoring'] = 'forward' if kind == 'nopt-fwd' else 'endpoint'
+            _worker[key] = NoiseOptGoalAgent(checkpoint, 'cuda', **kwargs)
         else:
             raise ValueError(kind)
     return _worker[key]
@@ -88,7 +97,7 @@ def run_episode(job):
     agent = make_agent(kind, checkpoint, world_model, config)
     episode_seed = seed + 1_000_000 * sample_seed
     goal_frames = None
-    if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd'):
+    if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd'):
         goal_frames, init_frame = scene_goal_frames(goals, seed)
         agent.reset(goal_frames, init_frame, episode_seed)
     else:
@@ -128,7 +137,7 @@ def run_episode(job):
         from assignment.training.data.recording import write_video
         Path(video).parent.mkdir(parents=True, exist_ok=True)
         write_video(Path(video), [f[None] for f in frames], STRIDE)
-    goal_info = dict(goal_index=agent.index, goals=len(goal_frames)) if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd') else {}
+    goal_info = dict(goal_index=agent.index, goals=len(goal_frames)) if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') else {}
     return dict(scene_seed=seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
                 final_count=int(info.get('count', 0)), first_placement_step=first_placement,
                 ground_falls=int(ground), grasp_steps=int(touched), lifted_steps=int(lifted),
@@ -155,13 +164,20 @@ def summarize(results, target):
 def build_agent_config(args):
     """Build agent kwargs from CLI args, including only params relevant to the kind."""
     config = {}
-    if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd'):
+    if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd'):
         config['candidates'] = args.candidates
         config['tau'] = args.tau
     if args.kind in ('cem', 'cem-fwd'):
         config['cem_elite'] = args.cem_elite
         config['cem_iters'] = args.cem_iters
         config['resample_noise'] = args.resample_noise
+    if args.kind in ('dps', 'dps-fwd'):
+        config['guide_alpha'] = args.guide_alpha
+        config['guide_start'] = args.guide_start
+    if args.kind in ('nopt', 'nopt-fwd'):
+        config['opt_steps'] = args.opt_steps
+        config['opt_lr'] = args.opt_lr
+        config['opt_lam'] = args.opt_lam
     if args.generate is not None:
         config['generate'] = args.generate
     config['execute'] = args.execute
@@ -241,7 +257,7 @@ def main():
     p.add_argument('--world-model', type=Path, default=DEFAULT_WORLD_MODEL)
     p.add_argument('--goals', type=Path, default=DEFAULT_GOALS)
 
-    p.add_argument('--kind', choices=('df', 'goal', 'cem', 'goal-fwd', 'cem-fwd'), default='goal')
+    p.add_argument('--kind', choices=('df', 'goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd'), default='goal')
     p.add_argument('--candidates', type=int, default=16, help='Candidate chunks per replanning step (goal/cem kind)')
     p.add_argument('--execute', type=int, default=1, help='Blocks to execute per replanning step')
     p.add_argument('--generate', type=int, default=None, help='Blocks to generate per candidate (default: policy horizon)')
@@ -250,6 +266,11 @@ def main():
     p.add_argument('--cem-elite', type=int, default=6, help='Particles to keep per resampling step (cem kind)')
     p.add_argument('--cem-iters', type=int, default=2, help='Intermediate resampling points during ODE (cem kind)')
     p.add_argument('--resample-noise', type=float, default=0.15, help='Diversity noise scale after resampling (cem kind)')
+    p.add_argument('--guide-alpha', type=float, default=0.1, help='DPS guidance strength (dps kind)')
+    p.add_argument('--guide-start', type=float, default=0.5, help='DPS: only guide when t <= this (dps kind)')
+    p.add_argument('--opt-steps', type=int, default=5, help='Noise-opt: Adam iterations (nopt kind)')
+    p.add_argument('--opt-lr', type=float, default=0.01, help='Noise-opt: Adam learning rate (nopt kind)')
+    p.add_argument('--opt-lam', type=float, default=0.01, help='Noise-opt: L2 regularisation weight (nopt kind)')
 
     p.add_argument('--seed', type=int, nargs='+', default=[0], help='Sample seed(s)')
     p.add_argument('--episodes', type=int, default=100, help='Number of scenes')
@@ -264,7 +285,7 @@ def main():
     p.add_argument('--workers', type=int, default=8)
 
     args = p.parse_args()
-    if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd') and not args.goals.exists():
+    if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') and not args.goals.exists():
         p.error(f'--goals path does not exist: {args.goals}')
 
     out_dir = PROJECT_ROOT / 'planning_eval' / args.run_name
@@ -297,7 +318,7 @@ def main():
     task = dict(target_count=args.target_count, horizon=args.horizon, terminate_on_ground=False)
     agent_config = build_agent_config(args)
     wm = str(args.world_model) if args.world_model else None
-    goals_path = str(args.goals) if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd') else None
+    goals_path = str(args.goals) if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') else None
 
     ctx = mp.get_context('spawn')
     gpus = [int(g) for g in args.gpus.split(',')]

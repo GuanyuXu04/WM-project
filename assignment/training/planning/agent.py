@@ -234,3 +234,205 @@ class CEMGoalPlanningAgent(GoalPlanningAgent):
         block = self.queue.pop(0)
         self.executed.append(torch.from_numpy((block.reshape(-1) - self.a_mean) / self.a_std).to(self.device))
         return block
+
+
+class GuidedGoalAgent(GoalPlanningAgent):
+    """Base for agents that use differentiable world-model scoring to guide action generation.
+
+    Disables parameter gradients on the frozen policy and world model,
+    and provides a differentiable rollout + goal-distance loss for subclasses.
+    """
+
+    def __init__(self, policy_path, device='cuda', **kwargs):
+        super().__init__(policy_path, device, **kwargs)
+        for p in self.policy.parameters():
+            p.requires_grad_(False)
+        for p in self.encoder.parameters():
+            p.requires_grad_(False)
+
+    def _differentiable_rollout(self, emb, act_emb, steps):
+        """World-model rollout that preserves the computation graph (no @torch.no_grad)."""
+        ctx = self.encoder.cfg.context
+        hist = emb
+        for h in range(steps):
+            window = hist[:, -ctx:]
+            first = hist.size(1) - window.size(1)
+            pred = self.encoder.predict(window, act_emb[:, first:first + window.size(1)])[:, -1:]
+            hist = torch.cat([hist, pred], 1)
+        return hist[:, emb.size(1):]
+
+    def _goal_loss(self, actions, n):
+        """Differentiable goal distance from normalised action blocks (B, H, action_dim)."""
+        past = self.executed[len(self.executed) - len(self.frames) + 1:] if len(self.frames) > 1 else []
+        if past:
+            past_t = torch.stack(past)[None].expand(n, -1, -1)
+            acts = torch.cat([past_t, actions], 1)
+        else:
+            acts = actions
+        with self._autocast():
+            act_emb = self.encoder.action_encoder(acts)
+            frames_t = torch.stack(self.frames)[None].expand(n, -1, -1)
+            pred = self._differentiable_rollout(frames_t, act_emb, self.generate)
+        if self.scoring == 'forward':
+            remaining = self.goals[self.index:]
+            d = (pred.float()[:, :, None] - remaining[None, None]).square().sum(-1)
+            return d.min(dim=2).values.min(dim=1).values.sum()
+        return (pred[:, -1].float() - self.goals[self.index]).square().sum(-1).sum()
+
+    def _score_final(self, blocks, n):
+        """Non-differentiable scoring for final candidate selection."""
+        past = self.executed[len(self.executed) - len(self.frames) + 1:] if len(self.frames) > 1 else []
+        acts = torch.cat([torch.stack(past)[None].expand(n, -1, -1), blocks], 1) if past else blocks
+        with self._autocast():
+            pred = self.encoder.rollout(torch.stack(self.frames)[None].expand(n, -1, -1),
+                                        self.encoder.action_encoder(acts), self.generate)
+        if self.scoring == 'forward':
+            remaining = self.goals[self.index:]
+            d = (pred.float()[:, :, None] - remaining[None, None]).square().sum(-1)
+            return d.min(dim=2).values.min(dim=1).values
+        return (pred[:, -1].float() - self.goals[self.index]).square().sum(-1)
+
+    def _ode_step(self, x, t_tensor, z_ctx, dt):
+        """Single Euler step of the rectified-flow ODE (checkpointable)."""
+        with self._autocast():
+            v = self.policy(z_ctx, x, t_tensor)
+        return x + dt * v.float()
+
+
+class DPSGoalAgent(GuidedGoalAgent):
+    """Goal planner using Diffusion Posterior Sampling (DPS) guidance.
+
+    At each ODE denoising step (when t <= guide_start), computes the Tweedie
+    denoised estimate a_hat = x_t - t * v, scores it via the world model, and
+    uses the normalised gradient to steer sampling toward goal-reaching actions.
+    Optionally runs multiple guided candidates and picks the best.
+    """
+
+    def __init__(self, policy_path, device='cuda', candidates=4, tau=.25,
+                 guide_alpha=0.1, guide_start=0.5, scoring='endpoint', **kwargs):
+        super().__init__(policy_path, device, candidates=candidates, tau=tau, scoring=scoring, **kwargs)
+        self.guide_alpha = guide_alpha
+        self.guide_start = guide_start
+
+    @torch.no_grad()
+    def step(self, frame):
+        if self.goals is None:
+            raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
+        z = self._encode(frame[None])[0]
+        ctx_wm = self.encoder.cfg.context
+        self.frames = (self.frames + [z])[-ctx_wm:]
+        self.history = (self.history + [(z - self.z_mean) / self.z_std])[-self.policy.cfg.context:]
+        self.goal_index(z)
+
+        if not self.queue:
+            n = self.candidates
+            pctx = [self.history[0]] * (self.policy.cfg.context - len(self.history)) + self.history
+            z_ctx = torch.stack(pctx)[None].expand(n, -1, -1)
+            h = self.generate
+            device = z.device
+
+            x = torch.randn(n, h, self.policy.cfg.action_dim, device=device, generator=self.generator)
+
+            for s in range(self.n_steps):
+                t_now = 1.0 - s / self.n_steps
+                t_next = 1.0 - (s + 1) / self.n_steps
+                t_tensor = torch.full((n, h), t_now, device=device)
+
+                with self._autocast():
+                    v = self.policy(z_ctx, x, t_tensor).float()
+
+                if t_now <= self.guide_start:
+                    a_hat = (x - t_now * v).detach().requires_grad_(True)
+                    with torch.enable_grad():
+                        loss = self._goal_loss(a_hat, n)
+                        loss.backward()
+                    grad = a_hat.grad
+                    grad_norm = grad.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1).clamp(min=1e-8)
+                    grad = grad / grad_norm
+                    x = x + (t_next - t_now) * v - self.guide_alpha * grad
+                else:
+                    x = x + (t_next - t_now) * v
+
+            blocks = x
+            best = 0
+            if n > 1:
+                self.last_distance = self._score_final(blocks, n)
+                best = int(self.last_distance.argmin())
+            raw = np.clip(blocks[best, :self.execute].cpu().numpy() * self.a_std + self.a_mean, -1, 1)
+            self.queue = list(raw.reshape(-1, STRIDE, RAW_ACTION_DIM))
+
+        block = self.queue.pop(0)
+        self.executed.append(torch.from_numpy((block.reshape(-1) - self.a_mean) / self.a_std).to(self.device))
+        return block
+
+
+class NoiseOptGoalAgent(GuidedGoalAgent):
+    """Goal planner using noise-space trajectory optimisation.
+
+    Treats the deterministic rectified-flow ODE as a differentiable map
+    G: a^T -> a^0 and optimises the initial noise a^T with Adam.  L2
+    regularisation keeps a^T near the N(0,I) prior, constraining the
+    generated actions to remain within the policy's support.
+    """
+
+    def __init__(self, policy_path, device='cuda', candidates=4, tau=.25,
+                 opt_steps=5, opt_lr=0.01, opt_lam=0.01, scoring='endpoint', **kwargs):
+        super().__init__(policy_path, device, candidates=candidates, tau=tau, scoring=scoring, **kwargs)
+        self.opt_steps = opt_steps
+        self.opt_lr = opt_lr
+        self.opt_lam = opt_lam
+
+    @torch.no_grad()
+    def step(self, frame):
+        if self.goals is None:
+            raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
+        z = self._encode(frame[None])[0]
+        ctx_wm = self.encoder.cfg.context
+        self.frames = (self.frames + [z])[-ctx_wm:]
+        self.history = (self.history + [(z - self.z_mean) / self.z_std])[-self.policy.cfg.context:]
+        self.goal_index(z)
+
+        if not self.queue:
+            n = self.candidates
+            pctx = [self.history[0]] * (self.policy.cfg.context - len(self.history)) + self.history
+            z_ctx = torch.stack(pctx)[None].expand(n, -1, -1)
+            h = self.generate
+            device = z.device
+
+            a_T_init = torch.randn(n, h, self.policy.cfg.action_dim, device=device, generator=self.generator)
+
+            with torch.enable_grad():
+                a_T = a_T_init.clone().requires_grad_(True)
+                opt = torch.optim.Adam([a_T], lr=self.opt_lr)
+                for _ in range(self.opt_steps):
+                    opt.zero_grad()
+                    x = a_T
+                    for s in range(self.n_steps):
+                        t_now = 1.0 - s / self.n_steps
+                        t_next = 1.0 - (s + 1) / self.n_steps
+                        t_tensor = torch.full((n, h), t_now, device=device)
+                        x = self._ode_step(x, t_tensor, z_ctx, t_next - t_now)
+                    loss = self._goal_loss(x, n) + self.opt_lam * a_T.square().sum()
+                    loss.backward()
+                    opt.step()
+
+            x = a_T.detach()
+            for s in range(self.n_steps):
+                t_now = 1.0 - s / self.n_steps
+                t_next = 1.0 - (s + 1) / self.n_steps
+                t_tensor = torch.full((n, h), t_now, device=device)
+                with self._autocast():
+                    v = self.policy(z_ctx, x, t_tensor).float()
+                x = x + (t_next - t_now) * v
+
+            blocks = x
+            best = 0
+            if n > 1:
+                self.last_distance = self._score_final(blocks, n)
+                best = int(self.last_distance.argmin())
+            raw = np.clip(blocks[best, :self.execute].cpu().numpy() * self.a_std + self.a_mean, -1, 1)
+            self.queue = list(raw.reshape(-1, STRIDE, RAW_ACTION_DIM))
+
+        block = self.queue.pop(0)
+        self.executed.append(torch.from_numpy((block.reshape(-1) - self.a_mean) / self.a_std).to(self.device))
+        return block
