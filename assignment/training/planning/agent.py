@@ -349,7 +349,8 @@ class DPSGoalAgent(GuidedGoalAgent):
                     grad = a_hat.grad
                     grad_norm = grad.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1).clamp(min=1e-8)
                     grad = grad / grad_norm
-                    x = x + (t_next - t_now) * v - self.guide_alpha * grad
+                    step = 1.0 / self.n_steps
+                    x = x + (t_next - t_now) * v - self.guide_alpha * step * grad
                 else:
                     x = x + (t_next - t_now) * v
 
