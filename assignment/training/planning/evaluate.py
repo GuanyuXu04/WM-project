@@ -140,11 +140,55 @@ def scene_goal_frames(path, seed):
     return d['sub_frames'][i, :d['sub_count'][i]], d['init_frames'][i]
 
 
+# Video annotation of the active-subgoal panel: border colour per planning state.
+PANEL_STYLE = {
+    'policy': ((220, 40, 40), 'POLICY'),       # no reachable subgoal -> pure policy (panel dimmed)
+    'done': ((150, 60, 200), 'DONE'),          # last subgoal reached -> pure policy
+    'skip': ((40, 110, 230), 'SKIP'),          # jumped forward (shown for SKIP_FLASH frames)
+    'back': ((240, 140, 20), 'BACK'),          # index below the highest one reached so far
+    'hold': ((240, 210, 30), 'HOLD'),          # B rebound: g_m reached but g_{m+1} unreachable -> stay
+}
+SKIP_FLASH = 4
+
+
+def goal_panel(agent, goal_frames):
+    """Active subgoal image, annotated with 'm=<index> <state>' and a coloured border."""
+    from PIL import Image, ImageDraw
+    panel = goal_frames[min(agent.index, len(goal_frames) - 1)].copy()
+    mode = getattr(agent, 'mode', 'guided')
+    if mode == 'stuck':
+        state = 'policy'
+    elif mode == 'exhausted':
+        state = 'done'
+    elif agent.last_skip_call is not None and agent.calls - agent.last_skip_call <= SKIP_FLASH:
+        state = 'skip'
+    elif agent.last_rebound_call is not None and agent.last_rebound_call == agent.calls - 1:
+        state = 'hold'
+    elif agent.index < agent.max_index:
+        state = 'back'
+    else:
+        state = None
+    color, label = PANEL_STYLE[state] if state else (None, 'GUIDED')
+    if state == 'policy':
+        panel = (panel * .45).astype(np.uint8)
+    if color:
+        b = 3
+        panel[:b], panel[-b:], panel[:, :b], panel[:, -b:] = color, color, color, color
+    img = Image.fromarray(panel)
+    draw = ImageDraw.Draw(img)
+    text = f'm={agent.index}/{len(goal_frames) - 1} {label}'
+    x0, y0, x1, y1 = draw.textbbox((5, 4), text)
+    draw.rectangle((x0 - 2, y0 - 1, x1 + 2, y1 + 1), fill=(0, 0, 0))
+    draw.text((5, 4), text, fill=color or (255, 255, 255))
+    return np.asarray(img)
+
+
 def run_episode(job):
     kind, checkpoint, world_model, config, seed, task_kwargs, resolution, video, goals, sample_seed = job
     from assignment.training.data.cache import STRIDE
     from assignment.training.data.signals import events, row_hand_parts, row_lifted
     from assignment.training.data.task import StackTaskEnv, TaskConfig
+    from cube_pick.env import DT
     import hashlib
     import random as _random
     import torch
@@ -191,7 +235,7 @@ def run_episode(job):
             trace.update(np.ascontiguousarray(block).tobytes())
             if video:
                 frames.append(frame if goal_frames is None else
-                              np.concatenate([frame, goal_frames[min(agent.index, len(goal_frames) - 1)]], axis=0))
+                              np.concatenate([frame, goal_panel(agent, goal_frames)], axis=0))
         _, _, terminated, truncated, info = env.step(block[step % STRIDE])
         while len(stage_steps) < info['placed']:
             stage_steps.append(step + 1)
@@ -217,7 +261,15 @@ def run_episode(job):
     if is_goal_kind(kind):
         goal_info = dict(goal_index=agent.index, goals=len(goal_frames),
                          plan_trace=[list(t) for t in agent.trace],
-                         plan_stats=plan_stats(agent.trace, found, step + 1))
+                         plan_stats=plan_stats(agent.trace, found, step + 1),
+                         goal_events=[{'step': e['step'], 'video_frame': e['step'] // STRIDE,
+                                       'video_time': round(e['step'] * DT, 1),
+                                       **{k: v for k, v in e.items() if k != 'step'}}
+                                      for e in agent.goal_events])
+        goal_info['plan_stats'].update(
+            rebounds=agent.rebounds,
+            switches={t: sum(e['type'] == t for e in agent.goal_events)
+                      for t in ('advance', 'back', 'skip', 'policy_on', 'policy_off')})
     return dict(scene_seed=seed, sample_seed=sample_seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
                 final_count=int(info.get('count', 0)), first_placement_step=first_placement,
                 ground_falls=int(ground), grasp_steps=int(touched), lifted_steps=int(lifted),
@@ -275,8 +327,9 @@ def total_plan_stats(results):
     out = dict(steps={m: sum(r['steps'][m] for r in rs) for m in rs[0]['steps']},
                plans={m: sum(r['plans'][m] for r in rs) for m in rs[0]['plans']})
     for k in ('stuck_after_failure_steps', 'stuck_no_failure_steps',
-              'stuck_segments_after_failure', 'stuck_segments_no_failure'):
-        out[k] = sum(r[k] for r in rs)
+              'stuck_segments_after_failure', 'stuck_segments_no_failure', 'rebounds'):
+        out[k] = sum(r.get(k, 0) for r in rs)
+    out['switches'] = dict(sum((Counter(r.get('switches', {})) for r in rs), Counter()))
     total = sum(out['steps'].values()) or 1
     out['step_share'] = {m: round(v / total, 4) for m, v in out['steps'].items()}
     out['step_share']['stuck_after_failure'] = round(out['stuck_after_failure_steps'] / total, 4)
@@ -433,7 +486,10 @@ def save_outputs(out_dir, per_seed_results, target, kind, agent_config, seeds, t
                  + f"\n  pure policy, no subgoal reachable: after failure={sh['stuck_after_failure']:.3f} "
                    f"({ps['stuck_segments_after_failure']} stretches)  no failure={sh['stuck_no_failure']:.3f} "
                    f"({ps['stuck_segments_no_failure']} stretches)"
-                 + '\n  replans: ' + '  '.join(f'{m}={v}' for m, v in ps['plans'].items()) + '\n')
+                 + '\n  replans: ' + '  '.join(f'{m}={v}' for m, v in ps['plans'].items())
+                 + '\n  switches: ' + '  '.join(f'{t}={ps["switches"].get(t, 0)}'
+                                                for t in ('advance', 'back', 'skip', 'policy_on', 'policy_off'))
+                 + f"  rebounds={ps['rebounds']}  (per-episode timeline: report.json episodes[*].goal_events)\n")
     text += ('\nmean_box ±SE / 95% CI: uncertainty of the mean (t-interval). Two runs differ only if their\n'
              'difference is resolved: python -m assignment.training.planning.compare RUN_A RUN_B\n'
              'Event columns: cumulative signals.events() counts over all episodes of that row.\n')

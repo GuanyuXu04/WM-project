@@ -131,14 +131,22 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.frames, self.executed, self.index = [], [], 0
         self.last_distance = self.goals = self.gap = None
         self.exhausted, self.calls, self.trace = False, 0, []
+        # Switch log (see _record_switches): goal_events, effective mode at the last plan, highest
+        # index reached, rebound count, and bookkeeping for the current step / policy stretch.
+        self.goal_events, self.mode, self.max_index, self.rebounds = [], 'guided', 0, 0
+        self.last_skip_call, self._policy_start, self._advances, self._ratios = None, None, [], None
+        self.last_rebound_call = None
         if goal_frames is not None:
             self.goals = self._encode(np.asarray(goal_frames))
             prev = torch.cat([self._encode(np.asarray(init_frame)[None]), self.goals[:-1]])
             self.gap = (self.goals-prev).square().sum(-1)
 
     def goal_index(self, z):
-        while self.index < len(self.goals)-1 and \
-                (z-self.goals[self.index]).square().sum() < self.tau*self.gap[self.index]:
+        while self.index < len(self.goals)-1:
+            d = (z-self.goals[self.index]).square().sum()
+            if not d < self.tau*self.gap[self.index]:
+                break
+            self._advances.append((self.index, round(float(d/self.gap[self.index]), 4)))
             self.index += 1
         if self.index == len(self.goals)-1 and \
                 (z-self.goals[self.index]).square().sum() < self.tau*self.gap[self.index]:
@@ -194,7 +202,8 @@ class GoalPlanningAgent(LatentPolicyAgent):
         m = self.index
         r = (pred[:, :, None]-self.goals[None, None]).square().sum(-1).amin(dim=(0, 1))
         ok = (r < self.tau_reach*self.gap).tolist()
-        ratio = float(r[m]/self.gap[m])
+        self._ratios = (r/self.gap).tolist()
+        ratio = self._ratios[m]
         if self.exhausted:
             return 'exhausted', ratio
         if ok[m]:
@@ -232,6 +241,45 @@ class GoalPlanningAgent(LatentPolicyAgent):
             best = int(self.last_distance.argmin())
         return blocks[best], mode, ratio
 
+    def _record_switches(self, pre, mid, mode, ratio):
+        """Append subgoal-switch / mode-change events of this step to self.goal_events.
+
+        pre: index before this step's real-state check, mid: after it, self.index: after gating.
+        mode: this plan's mode (None when no replanning happened this step). Event types:
+          advance    real state passed the tau test: g_from -> g_to (ratio = ||z-g_from||^2/gap)
+          back/skip  reachability gating moved the index (ratio_from/ratio_to = min imagined
+                     distance / gap of the old and new subgoal)
+          policy_on  pure policy starts (reason 'stuck' or 'exhausted'; ratio = best imagined
+                     distance / gap of g_m)
+          policy_off guidance resumes (duration = env steps spent in pure policy)
+        An advance immediately undone by a 'back' to the same index in the same step (variant B,
+        real state looks like g_{m-1} but g_m is unreachable) is not logged; it counts as a rebound.
+        """
+        step, post, add = self.calls*STRIDE, self.index, self.goal_events.append
+        if mode == 'back' and post == pre and mid == pre+1:
+            self.rebounds += 1
+            self.last_rebound_call = self.calls
+        else:
+            for frm, r in self._advances:
+                add({'step': step, 'type': 'advance', 'from': frm, 'to': frm+1, 'ratio': r})
+            if mode in ('back', 'skip'):
+                add({'step': step, 'type': mode, 'from': mid, 'to': post,
+                     'ratio_from': round(self._ratios[mid], 4), 'ratio_to': round(self._ratios[post], 4)})
+        if mode is not None:
+            prev = self.mode
+            if mode in POLICY_MODES and mode != prev:
+                add({'step': step, 'type': 'policy_on', 'from': post, 'to': post, 'reason': mode,
+                     'ratio': None if ratio is None else round(ratio, 4)})
+                if prev not in POLICY_MODES:
+                    self._policy_start = step
+            elif mode not in POLICY_MODES and prev in POLICY_MODES:
+                add({'step': step, 'type': 'policy_off', 'from': post, 'to': post,
+                     'duration': step-self._policy_start})
+            if mode == 'skip':
+                self.last_skip_call = self.calls
+            self.mode = mode
+        self.max_index = max(self.max_index, post)
+
     @torch.no_grad()
     def step(self, frame):
         if self.goals is None:
@@ -240,13 +288,18 @@ class GoalPlanningAgent(LatentPolicyAgent):
         ctx = self.encoder.cfg.context
         self.frames = (self.frames+[z])[-ctx:]
         self.history = (self.history+[(z-self.z_mean)/self.z_std])[-self.policy.cfg.context:]
+        pre, self._advances = self.index, []
         self.goal_index(z)
+        mid = self.index
         if not self.queue:
             chunk, mode, ratio = self._plan()
             # (env step at planning time, active subgoal index, mode, ratio r_m/gap_m or None)
             self.trace.append((self.calls*STRIDE, self.index, mode, None if ratio is None else round(ratio, 4)))
+            self._record_switches(pre, mid, mode, ratio)
             raw = np.clip(chunk[:self.execute].detach().cpu().numpy()*self.a_std+self.a_mean, -1, 1)
             self.queue = list(raw.reshape(-1, STRIDE, RAW_ACTION_DIM))
+        else:  # no replanning this step (execute > 1): only real-state advances can happen
+            self._record_switches(pre, mid, None, None)
         self.calls += 1
         block = self.queue.pop(0)
         self.executed.append(torch.from_numpy((block.reshape(-1)-self.a_mean)/self.a_std).to(self.device))
