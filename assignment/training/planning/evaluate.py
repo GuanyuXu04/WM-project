@@ -8,7 +8,7 @@ from collections import Counter
 import json
 import multiprocessing as mp
 import os
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 import subprocess
 import time
@@ -22,6 +22,7 @@ DEFAULT_GOALS = PROJECT_ROOT / 'checkpoints/stack-baseline/goals-every80.npz'
 
 _worker = {}
 _goals = {}
+_deterministic_configured = False
 
 
 def code_version():
@@ -48,6 +49,13 @@ def init_worker(counter, gpus):
 
 
 def make_agent(kind, checkpoint, world_model, config):
+    global _deterministic_configured
+    if not _deterministic_configured:
+        import torch
+        torch.use_deterministic_algorithms(True)
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+        _deterministic_configured = True
     key = (kind, checkpoint, world_model, json.dumps(config, sort_keys=True))
     if key not in _worker:
         _worker.clear()
@@ -92,7 +100,7 @@ def scene_goal_frames(path, seed):
 def run_episode(job):
     kind, checkpoint, world_model, config, seed, task_kwargs, resolution, video, goals, sample_seed = job
     from assignment.training.data.cache import STRIDE
-    from assignment.training.data.signals import row_hand_parts, row_lifted
+    from assignment.training.data.signals import events, row_hand_parts, row_lifted
     from assignment.training.data.task import StackTaskEnv, TaskConfig
     agent = make_agent(kind, checkpoint, world_model, config)
     episode_seed = seed + 1_000_000 * sample_seed
@@ -109,6 +117,8 @@ def run_episode(job):
     max_placed, first_placement, ground, info, success = 0, None, 0, {}, False
     touched = lifted = 0
     stage_steps = []
+    # Full privileged object trajectory for the offline event labeler (env.history keeps only 31 rows).
+    obj_rows = [{k: v for k, v in env.env.history[-1].items() if k.startswith('object_')}]
     frames, start, agent_s = [], time.time(), 0.
     for step in range(task.horizon):
         if step % STRIDE == 0:
@@ -124,6 +134,7 @@ def run_episode(job):
             stage_steps.append(step + 1)
         ground += info['ground']
         row = env.env.history[-1]
+        obj_rows.append({k: v for k, v in row.items() if k.startswith('object_')})
         touched += bool((row_hand_parts(row)[0] >= 2).any())
         lifted += bool((row_lifted(row) & ~env.members).any())
         if info['placed'] > max_placed and first_placement is None:
@@ -132,6 +143,8 @@ def run_episode(job):
         if terminated or truncated:
             success = bool(info['success'])
             break
+    truth = {k: np.stack([r[k] for r in obj_rows]) for k in obj_rows[0]}
+    found = events(truth, env.goal, env.half)
     env.close()
     if video:
         from assignment.training.data.recording import write_video
@@ -141,7 +154,21 @@ def run_episode(job):
     return dict(scene_seed=seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
                 final_count=int(info.get('count', 0)), first_placement_step=first_placement,
                 ground_falls=int(ground), grasp_steps=int(touched), lifted_steps=int(lifted),
-                stage_steps=stage_steps, agent_s=round(agent_s, 1), seconds=round(time.time() - start, 1))
+                stage_steps=stage_steps, event_counts=event_counts(found),
+                events=[dict(step=int(e['step']), event=e['event'], object=int(e['object'])) for e in found],
+                agent_s=round(agent_s, 1), seconds=round(time.time() - start, 1))
+
+
+def event_counts(found):
+    """Count of every signals.EVENTS type (zeros included) in one episode's event list."""
+    from assignment.training.data.signals import EVENTS
+    c = Counter(e['event'] for e in found)
+    return {k: int(c[k]) for k in EVENTS}
+
+
+def total_events(results):
+    from assignment.training.data.signals import EVENTS
+    return {k: int(sum(r['event_counts'][k] for r in results if 'event_counts' in r)) for k in EVENTS}
 
 
 def summarize(results, target):
@@ -158,6 +185,7 @@ def summarize(results, target):
         mean_steps_success=(float(np.mean([r['steps'] for r in results if r['success']]))
                             if any(r['success'] for r in results) else None),
         ground_fall_episodes=sum(r['ground_falls'] > 0 for r in results) / n,
+        event_totals=total_events(results),
     )
 
 
@@ -209,34 +237,32 @@ def save_outputs(out_dir, per_seed_results, target, kind, agent_config, seeds, t
         return
     overall = summarize(all_results, target)
 
-    header = f'{"seed":>6}  {"episodes":>8}  {">=1":>6}  {">=2":>6}  {">=3":>6}  {"4":>6}  {"Grasp":>6}  {"mean_box":>8}'
+    from assignment.training.data.signals import EVENTS
+    short = dict(grasp_attempt='attempt', grasp_failure='g_fail', placement='place', ground_fall='gnd_fall')
+    names = [short.get(k, k) for k in EVENTS]
+    header = (f'{"seed":>6}  {"episodes":>8}  {">=1":>6}  {">=2":>6}  {">=3":>6}  {"4":>6}  {"Grasp":>6}  '
+              f'{"mean_box":>8}' + ''.join(f'  {m:>8}' for m in names))
     sep = '-' * len(header)
+
+    def line(name, summ):
+        r = summ['reached']
+        ev = summ['event_totals']
+        return (f'{name:>6}  {summ["episodes"]:>8}  {r["placed>=1"]:>6.3f}  {r["placed>=2"]:>6.3f}  '
+                f'{r["placed>=3"]:>6.3f}  {r[f"placed>={target}"]:>6.3f}  {summ["grasped"]:>6.3f}  '
+                f'{summ["mean_max_placed"]:>8.3f}' + ''.join(f'  {ev[k]:>8d}' for k in EVENTS) + '\n')
+
     with open(out_dir / 'result.txt', 'w') as f:
         if interrupted:
             f.write('# PARTIAL (interrupted)\n')
         f.write(header + '\n')
         f.write(sep + '\n')
         for ss, summ in zip(sample_seeds, seed_summaries):
-            if summ is None:
-                continue
-            r = summ['reached']
-            f.write(f'{ss:>6}  {summ["episodes"]:>8}  '
-                    f'{r["placed>=1"]:>6.3f}  '
-                    f'{r["placed>=2"]:>6.3f}  '
-                    f'{r["placed>=3"]:>6.3f}  '
-                    f'{r[f"placed>={target}"]:>6.3f}  '
-                    f'{summ["grasped"]:>6.3f}  '
-                    f'{summ["mean_max_placed"]:>8.3f}\n')
+            if summ is not None:
+                f.write(line(ss, summ))
         if len(sample_seeds) > 1:
-            r = overall['reached']
             f.write(sep + '\n')
-            f.write(f'{"all":>6}  {overall["episodes"]:>8}  '
-                    f'{r["placed>=1"]:>6.3f}  '
-                    f'{r["placed>=2"]:>6.3f}  '
-                    f'{r["placed>=3"]:>6.3f}  '
-                    f'{r[f"placed>={target}"]:>6.3f}  '
-                    f'{overall["grasped"]:>6.3f}  '
-                    f'{overall["mean_max_placed"]:>8.3f}\n')
+            f.write(line('all', overall))
+        f.write('\nEvent columns: cumulative signals.events() counts over all episodes of that row.\n')
 
     report = dict(
         commit=code_version(), kind=kind, config=agent_config,
@@ -320,6 +346,7 @@ def main():
     wm = str(args.world_model) if args.world_model else None
     goals_path = str(args.goals) if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') else None
 
+    os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
     ctx = mp.get_context('spawn')
     gpus = [int(g) for g in args.gpus.split(',')]
     multi_seed = len(args.seed) > 1
@@ -339,7 +366,7 @@ def main():
                          goals_path, sample_seed)
                         for i, s in enumerate(seeds)]
 
-                futures = {pool.submit(run_episode, job): i for i, job in enumerate(jobs)}
+                futures = [pool.submit(run_episode, job) for job in jobs]
                 results = [None] * len(jobs)
                 placed_so_far, grasp_so_far, done = [], 0, 0
                 total = len(jobs)
@@ -348,9 +375,9 @@ def main():
                 if multi_seed:
                     print(f'\n--- seed {sample_seed} ---', flush=True)
 
-                for future in as_completed(futures):
+                for i, future in enumerate(futures):
                     r = future.result()
-                    results[futures[future]] = r
+                    results[i] = r
                     done += 1
                     placed_so_far.append(r['max_placed'])
                     grasp_so_far += (r['grasp_steps'] > 0)
@@ -370,6 +397,8 @@ def main():
                           f'>=1 {ge1:.3f}  >=2 {ge2:.3f}  >=3 {ge3:.3f}  4 {eq4:.3f}  '
                           f'G {grasp:.3f}  mean {mean:.2f}  '
                           f'ETA {fmt_eta(eta)}', flush=True)
+                    ev = total_events([x for x in results if x is not None])
+                    print('    events so far: ' + '  '.join(f'{k}={v}' for k, v in ev.items()), flush=True)
 
                 per_seed_results[sample_seed] = results
                 wall_s = round(time.time() - t0, 1)
@@ -384,6 +413,8 @@ def main():
                       f'Grasp={summ["grasped"]:.3f}  '
                       f'mean_box={summ["mean_max_placed"]:.3f}  '
                       f'wall={wall_s}s', flush=True)
+                print('    events total: ' + '  '.join(f'{k}={v}' for k, v in summ['event_totals'].items()),
+                      flush=True)
 
     except KeyboardInterrupt:
         interrupted = True
