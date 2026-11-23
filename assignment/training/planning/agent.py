@@ -135,7 +135,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         # index reached, rebound count, and bookkeeping for the current step / policy stretch.
         self.goal_events, self.mode, self.max_index, self.rebounds = [], 'guided', 0, 0
         self.last_skip_call, self._policy_start, self._advances, self._ratios = None, None, [], None
-        self.last_rebound_call = None
+        self.last_rebound_call, self.reach_trace, self._z = None, [], None
         if goal_frames is not None:
             self.goals = self._encode(np.asarray(goal_frames))
             prev = torch.cat([self._encode(np.asarray(init_frame)[None]), self.goals[:-1]])
@@ -217,15 +217,39 @@ class GoalPlanningAgent(LatentPolicyAgent):
             return 'skip', ratio
         return 'stuck', ratio
 
+    def _log_reach(self, pred):
+        """Diagnostics for calibrating reachability signals (read-only: no RNG, no state change).
+
+        pred: rollouts (n, H, d) of unguided prior samples. Appends to self.reach_trace
+          [step, m, real_m, r_prev, r_m, r_next, r1_m, tstar_m]
+        all distances squared and divided by that subgoal's gap ||g_j - g_{j-1}||^2:
+          real_m  ||z - g_m||^2 for the current real latent z (the advancement test uses < tau)
+          r_j     min over samples and horizon of ||z_hat - g_j||^2, j = m-1, m, m+1 (None if absent)
+          r1_m    same for g_m but only the first predicted step (short-horizon reachability)
+          tstar_m horizon step (0-based block) at which r_m is attained
+        """
+        m, G, gap = self.index, self.goals, self.gap
+        idx = [j for j in (m-1, m, m+1) if 0 <= j < len(G)]
+        d = (pred[:, :, None]-G[idx][None, None]).square().sum(-1).amin(dim=0)  # (H, k)
+        r = (d.amin(dim=0)/gap[idx]).tolist()
+        k = idx.index(m)
+        rj = {j: round(v, 4) for j, v in zip(idx, r)}
+        self.reach_trace.append([
+            self.calls*STRIDE, m, round(float((self._z-G[m]).square().sum()/gap[m]), 4),
+            rj.get(m-1), rj[m], rj.get(m+1), round(float(d[0, k]/gap[m]), 4), int(d[:, k].argmin())])
+
     def _plan(self):
         """Choose one chunk (generate, action_dim) of normalised actions; returns (chunk, mode, ratio)."""
         n = self.candidates
         if not self.reach:
             blocks, pred = self._propose(n)
             mode, ratio = 'guided', None
+            if not self.guided and pred is not None:  # candidates are unguided prior samples
+                self._log_reach(pred)
         else:
             probe = self._sample_prior(n)
             probe_pred = self._predict(probe)
+            self._log_reach(probe_pred)
             mode, ratio = self._reselect(probe_pred)
             if mode in POLICY_MODES:
                 self.last_distance = None
@@ -288,7 +312,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         ctx = self.encoder.cfg.context
         self.frames = (self.frames+[z])[-ctx:]
         self.history = (self.history+[(z-self.z_mean)/self.z_std])[-self.policy.cfg.context:]
-        pre, self._advances = self.index, []
+        pre, self._advances, self._z = self.index, [], z
         self.goal_index(z)
         mid = self.index
         if not self.queue:

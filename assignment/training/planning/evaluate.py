@@ -265,7 +265,9 @@ def run_episode(job):
                          goal_events=[{'step': e['step'], 'video_frame': e['step'] // STRIDE,
                                        'video_time': round(e['step'] * DT, 1),
                                        **{k: v for k, v in e.items() if k != 'step'}}
-                                      for e in agent.goal_events])
+                                      for e in agent.goal_events],
+                         # [step, m, real_m, r_prev, r_m, r_next, r1_m, tstar_m], see agent._log_reach
+                         reach_trace=agent.reach_trace)
         goal_info['plan_stats'].update(
             rebounds=agent.rebounds,
             switches={t: sum(e['type'] == t for e in agent.goal_events)
