@@ -20,6 +20,12 @@ DEFAULT_CHECKPOINT = PROJECT_ROOT / 'checkpoints/stack-baseline/df-smwm-c1-sigma
 DEFAULT_WORLD_MODEL = PROJECT_ROOT / 'checkpoints/stack-baseline/smwm-c3.pt'
 DEFAULT_GOALS = PROJECT_ROOT / 'checkpoints/stack-baseline/goals-every80.npz'
 
+# MuJoCo's EGL renderer on NVIDIA is not bit-reproducible with MSAA >= 4 combined with shadow
+# mapping: re-rendering the *same* physics state yields +-1 pixel jitter, which the closed loop
+# amplifies into different actions. 2x MSAA (shadows kept) is bit-exact, same speed, and closest to
+# the default 4x image. Physics and agent inference are already deterministic on their own.
+RENDER_OFFSAMPLES = 2
+
 _worker = {}
 _goals = {}
 _deterministic_configured = False
@@ -52,9 +58,12 @@ def make_agent(kind, checkpoint, world_model, config):
     global _deterministic_configured
     if not _deterministic_configured:
         import torch
-        torch.use_deterministic_algorithms(True)
-        torch.backends.cudnn.deterministic = True
+        # Fixed shapes on one GPU already give bit-identical inference; torch's strict deterministic
+        # mode only costs ~15-20% agent time. Kept behind --strict-det for debugging.
         torch.backends.cudnn.benchmark = False
+        if os.environ.get('EVAL_STRICT_DET') == '1':
+            torch.use_deterministic_algorithms(True)
+            torch.backends.cudnn.deterministic = True
         _deterministic_configured = True
     key = (kind, checkpoint, world_model, json.dumps(config, sort_keys=True))
     if key not in _worker:
@@ -102,8 +111,20 @@ def run_episode(job):
     from assignment.training.data.cache import STRIDE
     from assignment.training.data.signals import events, row_hand_parts, row_lifted
     from assignment.training.data.task import StackTaskEnv, TaskConfig
-    agent = make_agent(kind, checkpoint, world_model, config)
+    import hashlib
+    import random as _random
+    import torch
+    import mujoco
+
     episode_seed = seed + 1_000_000 * sample_seed
+    # Seed ALL global RNGs so any library code that touches them is deterministic
+    np.random.seed(int(episode_seed) % (2**32))
+    _random.seed(int(episode_seed))
+    torch.manual_seed(int(episode_seed))
+    if torch.cuda.is_available():
+        torch.cuda.manual_seed_all(int(episode_seed))
+
+    agent = make_agent(kind, checkpoint, world_model, config)
     goal_frames = None
     if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd'):
         goal_frames, init_frame = scene_goal_frames(goals, seed)
@@ -114,6 +135,14 @@ def run_episode(job):
     env = StackTaskEnv(task, seed)
     env.reset(('init', seed))
     env.env.resolution = resolution
+    if env.env.renderer is not None:  # offsamples is read when the GL context is created
+        env.env.renderer.close()
+        env.env.renderer = None
+    env.env.model.vis.quality.offsamples = RENDER_OFFSAMPLES
+    # Running digest of (physics state, frame, action) at every replanning step: two runs are
+    # identical iff their traces match.
+    trace = hashlib.md5()
+    state_buf = np.empty(mujoco.mj_stateSize(env.env.model, mujoco.mjtState.mjSTATE_INTEGRATION))
     max_placed, first_placement, ground, info, success = 0, None, 0, {}, False
     touched = lifted = 0
     stage_steps = []
@@ -126,6 +155,10 @@ def run_episode(job):
             t0 = time.time()
             block = agent.step(frame)
             agent_s += time.time() - t0
+            mujoco.mj_getState(env.env.model, env.env.data, state_buf, mujoco.mjtState.mjSTATE_INTEGRATION)
+            trace.update(state_buf.tobytes())
+            trace.update(frame.tobytes())
+            trace.update(np.ascontiguousarray(block).tobytes())
             if video:
                 frames.append(frame if goal_frames is None else
                               np.concatenate([frame, goal_frames[min(agent.index, len(goal_frames) - 1)]], axis=0))
@@ -156,7 +189,7 @@ def run_episode(job):
                 ground_falls=int(ground), grasp_steps=int(touched), lifted_steps=int(lifted),
                 stage_steps=stage_steps, event_counts=event_counts(found),
                 events=[dict(step=int(e['step']), event=e['event'], object=int(e['object'])) for e in found],
-                agent_s=round(agent_s, 1), seconds=round(time.time() - start, 1))
+                trace=trace.hexdigest(), agent_s=round(agent_s, 1), seconds=round(time.time() - start, 1))
 
 
 def event_counts(found):
@@ -309,6 +342,8 @@ def main():
     p.add_argument('--videos', type=int, default=10, help='Number of episodes to record')
     p.add_argument('--gpus', default='0')
     p.add_argument('--workers', type=int, default=8)
+    p.add_argument('--strict-det', action='store_true',
+                   help="Also enable torch.use_deterministic_algorithms (slower; not needed for reproducibility)")
 
     args = p.parse_args()
     if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') and not args.goals.exists():
@@ -327,6 +362,7 @@ def main():
 
     run_config = {k: _rel(v) for k, v in vars(args).items()}
     run_config['commit'] = code_version()
+    run_config['render_offsamples'] = RENDER_OFFSAMPLES
     (out_dir / 'run_config.json').write_text(json.dumps(run_config, indent=2))
 
     from assignment.training.data.signals import scene_split
@@ -346,7 +382,9 @@ def main():
     wm = str(args.world_model) if args.world_model else None
     goals_path = str(args.goals) if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') else None
 
-    os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
+    if args.strict_det:  # inherited by the spawned workers
+        os.environ['EVAL_STRICT_DET'] = '1'
+        os.environ['CUBLAS_WORKSPACE_CONFIG'] = ':4096:8'
     ctx = mp.get_context('spawn')
     gpus = [int(g) for g in args.gpus.split(',')]
     multi_seed = len(args.seed) > 1
@@ -396,7 +434,7 @@ def main():
                           f'scene={r["scene_seed"]}  placed={r["max_placed"]}  '
                           f'>=1 {ge1:.3f}  >=2 {ge2:.3f}  >=3 {ge3:.3f}  4 {eq4:.3f}  '
                           f'G {grasp:.3f}  mean {mean:.2f}  '
-                          f'ETA {fmt_eta(eta)}', flush=True)
+                          f'ETA {fmt_eta(eta)}  trace {r["trace"][:8]}', flush=True)
                     ev = total_events([x for x in results if x is not None])
                     print('    events so far: ' + '  '.join(f'{k}={v}' for k, v in ev.items()), flush=True)
 
