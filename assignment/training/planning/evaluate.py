@@ -4,7 +4,7 @@ Usage:
     python -m assignment.training.planning.evaluate --run-name test --candidates 32
 """
 import argparse
-from collections import Counter
+from collections import Counter, defaultdict
 import json
 import multiprocessing as mp
 import os
@@ -30,17 +30,21 @@ DEFAULT_GOALS = PROJECT_ROOT / 'checkpoints/stack-baseline/goals-every80.npz'
 # jitter and measurably hurts the planners, so the original rendering is kept and run-to-run
 # variation is handled statistically (see compare.py).
 
-# Base planners and their reachability-gated variants (<base>-rA / <base>-rB, see GoalPlanningAgent).
+# Base planners and their failure-recovery variants (<base>-recover, see GoalPlanningAgent).
 BASE_GOAL_KINDS = ('goal', 'goal-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd')
-REACH_BASES = ('goal', 'goal-fwd', 'dps', 'dps-fwd')  # TODO: nopt / nopt-fwd reachability variants
-KINDS = ('df',) + BASE_GOAL_KINDS + tuple(f'{b}-r{v}' for b in REACH_BASES for v in 'AB')
+RECOVER_BASES = ('goal', 'goal-fwd', 'dps', 'dps-fwd')  # TODO: nopt / nopt-fwd recovery variants
+KINDS = ('df',) + BASE_GOAL_KINDS + tuple(f'{b}-recover' for b in RECOVER_BASES)
+DEFAULT_PROBES = (PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt',
+                  PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt')
+DEFAULT_GOAL_LABELS = PROJECT_ROOT / 'checkpoints/stack-baseline/goal-labels-every80.npz'
+SWITCH_TYPES = ('advance', 'advance_blocked', 'catch_up', 'segment_end_lost', 'segment_end_released', 'policy_on')
 
 
 def parse_kind(kind):
-    """'dps-fwd-rB' -> ('dps-fwd', 'B'); 'goal' -> ('goal', None)."""
-    if kind[-3:] in ('-rA', '-rB'):
-        return kind[:-3], kind[-1]
-    return kind, None
+    """'dps-fwd-recover' -> ('dps-fwd', True); 'goal' -> ('goal', False)."""
+    if kind.endswith('-recover'):
+        return kind[:-len('-recover')], True
+    return kind, False
 
 
 def is_goal_kind(kind):
@@ -109,9 +113,9 @@ def make_agent(kind, checkpoint, world_model, config):
         from assignment.training.planning.agent import (
             DPSGoalAgent, GoalPlanningAgent, LatentPolicyAgent, NoiseOptGoalAgent,
         )
-        base, reach = parse_kind(kind)
-        if reach and base not in REACH_BASES:
-            raise NotImplementedError(f'reachability gating is not supported for {base} yet')  # TODO
+        base, recover = parse_kind(kind)
+        if recover and base not in RECOVER_BASES:
+            raise NotImplementedError(f'failure recovery is not supported for {base} yet')  # TODO
         kwargs = dict(config)
         if world_model:
             kwargs.setdefault('world_model', world_model)
@@ -119,8 +123,9 @@ def make_agent(kind, checkpoint, world_model, config):
             _worker[key] = LatentPolicyAgent(checkpoint, 'cuda', **kwargs)
         else:
             kwargs['scoring'] = 'forward' if base.endswith('-fwd') else 'endpoint'
-            if reach:
-                kwargs['reach'] = reach
+            kwargs.pop('goal_labels', None)  # read by run_episode, not an agent argument
+            if recover:
+                kwargs['recover'] = True
             cls = {'goal': GoalPlanningAgent, 'dps': DPSGoalAgent, 'nopt': NoiseOptGoalAgent}.get(base.split('-')[0])
             if cls is None:
                 raise ValueError(kind)
@@ -140,51 +145,103 @@ def scene_goal_frames(path, seed):
     return d['sub_frames'][i, :d['sub_count'][i]], d['init_frames'][i]
 
 
-# Video annotation of the active-subgoal panel: border colour per planning state.
-PANEL_STYLE = {
-    'policy': ((220, 40, 40), 'POLICY'),       # no reachable subgoal -> pure policy (panel dimmed)
-    'done': ((150, 60, 200), 'DONE'),          # last subgoal reached -> pure policy
-    'skip': ((40, 110, 230), 'SKIP'),          # jumped forward (shown for SKIP_FLASH frames)
-    'back': ((240, 140, 20), 'BACK'),          # index below the highest one reached so far
-    'hold': ((240, 210, 30), 'HOLD'),          # B rebound: g_m reached but g_{m+1} unreachable -> stay
-}
-SKIP_FLASH = 4
+# Video annotation of the active-subgoal panel.
+FLASH = 4  # frames a recovery event stays highlighted
+EVENT_STYLE = (  # (event, border colour, label), highest priority first
+    ('segment_end', (220, 40, 40), None),   # label set from the reason (LOST / RELEASED)
+    ('catch_up', (40, 110, 230), 'CATCH-UP'),
+    ('advance_blocked', (240, 210, 30), 'BLOCKED'),
+)
 
 
 def goal_panel(agent, goal_frames):
-    """Active subgoal image, annotated with 'm=<index> <state>' and a coloured border."""
+    """Active subgoal image annotated with 'm=<index>/<last>' and, for -recover planners, the subgoal
+    type, the current hand state H/C and the latest recovery event (coloured border)."""
     from PIL import Image, ImageDraw
     panel = goal_frames[min(agent.index, len(goal_frames) - 1)].copy()
-    mode = getattr(agent, 'mode', 'guided')
-    if mode == 'stuck':
-        state = 'policy'
-    elif mode == 'exhausted':
-        state = 'done'
-    elif agent.last_skip_call is not None and agent.calls - agent.last_skip_call <= SKIP_FLASH:
-        state = 'skip'
-    elif agent.last_rebound_call is not None and agent.last_rebound_call == agent.calls - 1:
-        state = 'hold'
-    elif agent.index < agent.max_index:
-        state = 'back'
-    else:
-        state = None
-    color, label = PANEL_STYLE[state] if state else (None, 'GUIDED')
-    if state == 'policy':
-        panel = (panel * .45).astype(np.uint8)
+    color, label = None, ''
+    if getattr(agent, 'recover', False):
+        label = f'{agent.types[agent.index].upper()} H{int(bool(agent.H))}C{int(bool(agent.C))}'
+        if agent.mode == 'exhausted':
+            color, label = (150, 60, 200), 'DONE (policy)'
+            panel = (panel * .45).astype(np.uint8)
+        else:
+            for ev, col, lab in EVENT_STYLE:
+                k = agent.last_event.get(ev)
+                if k is not None and agent.calls - 1 - k < FLASH:
+                    if ev == 'segment_end':
+                        last = next(e for e in reversed(agent.goal_events) if e['type'] == 'segment_end')
+                        lab = 'LOST' if last['reason'] == 'lost' else 'RELEASED'
+                    color, label = col, f'{label} {lab}'
+                    break
     if color:
         b = 3
         panel[:b], panel[-b:], panel[:, :b], panel[:, -b:] = color, color, color, color
     img = Image.fromarray(panel)
     draw = ImageDraw.Draw(img)
-    text = f'm={agent.index}/{len(goal_frames) - 1} {label}'
+    text = f'm={agent.index}/{len(goal_frames) - 1} {label}'.rstrip()
     x0, y0, x1, y1 = draw.textbbox((5, 4), text)
     draw.rectangle((x0 - 2, y0 - 1, x1 + 2, y1 + 1), fill=(0, 0, 0))
     draw.text((5, 4), text, fill=color or (255, 255, 255))
     return np.asarray(img)
 
 
+def hand_state(row, members):
+    """Ground-truth (holding, contact) of the current state, same definitions as the probe labels."""
+    from assignment.training.data.signals import row_hand_parts, row_lifted
+    return (bool((row_lifted(row) & ~members).any()),
+            bool(((row_hand_parts(row)[0] >= 2) & ~members).any()))
+
+
+_goal_labels = {}
+
+
+def scene_goal_labels(path, seed):
+    """(hold, contact) ground truth of one scene's subgoals (goal_labels.py output)."""
+    if _goal_labels.get('path') != path:
+        from assignment.training.planning.goal_labels import load_goal_labels
+        _goal_labels.clear()
+        _goal_labels.update(path=path, data=load_goal_labels(path))
+    return _goal_labels['data'][int(seed)]
+
+
+def log_frame(lat, step, z, row, members):
+    """Record one agent frame: latent + privileged state labels at the moment the frame was rendered."""
+    from assignment.training.data.signals import row_hand_parts, row_lifted
+    parts = row_hand_parts(row)[0]
+    lifted = row_lifted(row) & ~members
+    lat['z'].append(z.detach().float().cpu().numpy().astype(np.float16))
+    lat['step'].append(step)
+    lat['holding'].append(bool(lifted.any()))                    # some non-structure box is held in the air
+    lat['contact'].append(bool(((parts >= 2) & ~members).any()))  # >=2 hand parts press a non-structure box
+    lat['lifted'].append(lifted)
+    lat['hand_contact'].append(row['object_hand_contacts'] > 0)
+    lat['hand_parts'].append(parts.astype(np.int8))
+    lat['member'].append(np.asarray(members, bool).copy())
+
+
+def save_latents(path, lat, found, kind, seed, sample_seed, goals):
+    """One .npz per episode. Arrays over agent frames (every STRIDE env steps):
+      z (T, d) float16 raw encoder latent; step (T,) env step of the frame (same clock as events);
+      holding / contact (T,) bool episode-level labels; lifted / hand_contact / member (T, K) bool and
+      hand_parts (T, K) int8 per object. Plus event_step / event_type / event_object (signals.events),
+      goals (M, d) float16 subgoal latents for goal kinds, and scene_seed / sample_seed / kind."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    arrays = {k: np.stack(v) if k in ('z', 'lifted', 'hand_contact', 'hand_parts', 'member') else np.asarray(v)
+              for k, v in lat.items()}
+    if goals is not None:
+        arrays['goals'] = goals.float().cpu().numpy().astype(np.float16)
+    np.savez_compressed(
+        path, **arrays,
+        event_step=np.asarray([e['step'] for e in found], np.int32),
+        event_type=np.asarray([e['event'] for e in found]),
+        event_object=np.asarray([e['object'] for e in found], np.int32),
+        scene_seed=seed, sample_seed=sample_seed, kind=kind)
+
+
 def run_episode(job):
-    kind, checkpoint, world_model, config, seed, task_kwargs, resolution, video, goals, sample_seed = job
+    kind, checkpoint, world_model, config, seed, task_kwargs, resolution, video, goals, sample_seed, latents = job
     from assignment.training.data.cache import STRIDE
     from assignment.training.data.signals import events, row_hand_parts, row_lifted
     from assignment.training.data.task import StackTaskEnv, TaskConfig
@@ -206,7 +263,9 @@ def run_episode(job):
     goal_frames = None
     if is_goal_kind(kind):
         goal_frames, init_frame = scene_goal_frames(goals, seed)
-        agent.reset(goal_frames, init_frame, episode_seed)
+        oracle = parse_kind(kind)[1] and config.get('recover_labels') == 'oracle'
+        agent.reset(goal_frames, init_frame, episode_seed,
+                    **({'goal_labels': scene_goal_labels(config['goal_labels'], seed)} if oracle else {}))
     else:
         agent.reset(episode_seed)
     task = TaskConfig(**task_kwargs)
@@ -223,12 +282,17 @@ def run_episode(job):
     # Full privileged object trajectory for the offline event labeler (env.history keeps only 31 rows).
     obj_rows = [{k: v for k, v in env.env.history[-1].items() if k.startswith('object_')}]
     frames, start, agent_s = [], time.time(), 0.
+    lat = defaultdict(list)  # per-frame latents + privileged labels (--save-latents)
+    oracle = goal_frames is not None and parse_kind(kind)[1] and config.get('recover_labels') == 'oracle'
     for step in range(task.horizon):
         if step % STRIDE == 0:
             frame = np.concatenate(list(env.env.render()), axis=1)
             t0 = time.time()
-            block = agent.step(frame)
+            block = agent.step(frame, truth=hand_state(env.env.history[-1], env.members)) if oracle \
+                else agent.step(frame)
             agent_s += time.time() - t0
+            if latents:
+                log_frame(lat, step, agent.last_z, env.env.history[-1], env.members)
             mujoco.mj_getState(env.env.model, env.env.data, state_buf, mujoco.mjtState.mjSTATE_INTEGRATION)
             trace.update(state_buf.tobytes())
             trace.update(frame.tobytes())
@@ -253,6 +317,9 @@ def run_episode(job):
     truth = {k: np.stack([r[k] for r in obj_rows]) for k in obj_rows[0]}
     found = events(truth, env.goal, env.half)
     env.close()
+    if latents:
+        save_latents(latents, lat, found, kind, seed, sample_seed,
+                     agent.goals if goal_frames is not None else None)
     if video:
         from assignment.training.data.recording import write_video
         Path(video).parent.mkdir(parents=True, exist_ok=True)
@@ -268,10 +335,16 @@ def run_episode(job):
                                       for e in agent.goal_events],
                          # [step, m, real_m, r_prev, r_m, r_next, r1_m, tstar_m], see agent._log_reach
                          reach_trace=agent.reach_trace)
-        goal_info['plan_stats'].update(
-            rebounds=agent.rebounds,
-            switches={t: sum(e['type'] == t for e in agent.goal_events)
-                      for t in ('advance', 'back', 'skip', 'policy_on', 'policy_off')})
+        sw = Counter(e['type'] + (f"_{e['reason']}" if e['type'] == 'segment_end' else '')
+                     for e in agent.goal_events)
+        goal_info['plan_stats']['switches'] = {t: int(sw[t]) for t in SWITCH_TYPES}
+        if getattr(agent, 'recover', False):
+            goal_info.update(
+                goal_types=agent.types,
+                goal_segments=[{k: v for k, v in sg.items()} for sg in agent.segs],
+                goal_label_probs=agent.goal_label_probs,
+                # [step, m, type of g_m, H, C, p_hold, p_contact] per agent frame (after the update)
+                recover_trace=agent.recover_trace)
     return dict(scene_seed=seed, sample_seed=sample_seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
                 final_count=int(info.get('count', 0)), first_placement_step=first_placement,
                 ground_falls=int(ground), grasp_steps=int(touched), lifted_steps=int(lifted),
@@ -280,62 +353,27 @@ def run_episode(job):
                 trace=trace.hexdigest(), agent_s=round(agent_s, 1), seconds=round(time.time() - start, 1))
 
 
-FAILURE_EVENTS = ('drop', 'grasp_failure', 'collapse')
-# A pure-policy ('stuck') stretch counts as failure recovery if a failure event happened inside it or
-# at most this many env steps before it starts (= one subgoal spacing / planning horizon).
-FAILURE_LOOKBACK = 80
-
-
 def plan_stats(trace, found, total_steps):
-    """Env steps spent per planning mode, with 'stuck' (no reachable subgoal) stretches split by
-    whether a failure event explains them. trace: agent.trace entries (step, index, mode, ratio)."""
+    """Env steps and replans per planning mode. trace: agent.trace entries (step, index, mode, _)."""
     from assignment.training.planning.agent import MODES
     steps = dict.fromkeys(MODES, 0)
-    stuck_fail = stuck_nofail = seg_fail = seg_nofail = 0
-    fail_steps = [e['step'] for e in found if e['event'] in FAILURE_EVENTS]
-    seg = None  # [start, end) of the current stuck stretch
-
-    def close(seg):
-        nonlocal stuck_fail, stuck_nofail, seg_fail, seg_nofail
-        s, e = seg
-        if any(s - FAILURE_LOOKBACK <= f < e for f in fail_steps):
-            stuck_fail += e - s
-            seg_fail += 1
-        else:
-            stuck_nofail += e - s
-            seg_nofail += 1
-
     for k, (t, _, mode, _) in enumerate(trace):
-        end = trace[k + 1][0] if k + 1 < len(trace) else total_steps
-        steps[mode] += end - t
-        if mode == 'stuck':
-            seg = [seg[0] if seg else t, end]
-        elif seg:
-            close(seg)
-            seg = None
-    if seg:
-        close(seg)
+        steps[mode] += (trace[k + 1][0] if k + 1 < len(trace) else total_steps) - t
     plans = Counter(m for _, _, m, _ in trace)
-    return dict(steps=steps, stuck_after_failure_steps=stuck_fail, stuck_no_failure_steps=stuck_nofail,
-                stuck_segments_after_failure=seg_fail, stuck_segments_no_failure=seg_nofail,
-                plans={m: int(plans[m]) for m in MODES})
+    return dict(steps=steps, plans={m: int(plans[m]) for m in MODES})
 
 
 def total_plan_stats(results):
     """Summed plan_stats over episodes, plus each mode's share of all env steps."""
-    rs = [r['plan_stats'] for r in results if r.get('plan_stats')]
+    rs = [r['plan_stats'] for r in results if r.get('plan_stats') and 'switches' in r['plan_stats']]
     if not rs:
         return None
-    out = dict(steps={m: sum(r['steps'][m] for r in rs) for m in rs[0]['steps']},
-               plans={m: sum(r['plans'][m] for r in rs) for m in rs[0]['plans']})
-    for k in ('stuck_after_failure_steps', 'stuck_no_failure_steps',
-              'stuck_segments_after_failure', 'stuck_segments_no_failure', 'rebounds'):
-        out[k] = sum(r.get(k, 0) for r in rs)
-    out['switches'] = dict(sum((Counter(r.get('switches', {})) for r in rs), Counter()))
+    modes = rs[0]['steps']
+    out = dict(steps={m: sum(r['steps'].get(m, 0) for r in rs) for m in modes},
+               plans={m: sum(r['plans'].get(m, 0) for r in rs) for m in modes},
+               switches={t: sum(r['switches'].get(t, 0) for r in rs) for t in SWITCH_TYPES})
     total = sum(out['steps'].values()) or 1
     out['step_share'] = {m: round(v / total, 4) for m, v in out['steps'].items()}
-    out['step_share']['stuck_after_failure'] = round(out['stuck_after_failure_steps'] / total, 4)
-    out['step_share']['stuck_no_failure'] = round(out['stuck_no_failure_steps'] / total, 4)
     return out
 
 
@@ -378,9 +416,14 @@ def build_agent_config(args):
     if is_goal_kind(args.kind):
         config['candidates'] = args.candidates
         config['tau'] = args.tau
-    base, reach = parse_kind(args.kind)
-    if reach:
-        config['tau_reach'] = args.tau_reach
+    base, recover = parse_kind(args.kind)
+    if recover:
+        config['recover_labels'] = args.recover_labels
+        if args.recover_labels == 'probe':
+            config['probe_holding'] = str(args.probe_holding)
+            config['probe_contact'] = str(args.probe_contact)
+        else:
+            config['goal_labels'] = str(args.goal_labels)
     if base in ('dps', 'dps-fwd'):
         config['guide_alpha'] = args.guide_alpha
         config['guide_start'] = args.guide_start
@@ -485,13 +528,8 @@ def save_outputs(out_dir, per_seed_results, target, kind, agent_config, seeds, t
         sh = ps['step_share']
         text += ('\nPlan modes (share of env steps): '
                  + '  '.join(f'{m}={sh[m]:.3f}' for m in ps['steps'])
-                 + f"\n  pure policy, no subgoal reachable: after failure={sh['stuck_after_failure']:.3f} "
-                   f"({ps['stuck_segments_after_failure']} stretches)  no failure={sh['stuck_no_failure']:.3f} "
-                   f"({ps['stuck_segments_no_failure']} stretches)"
-                 + '\n  replans: ' + '  '.join(f'{m}={v}' for m, v in ps['plans'].items())
-                 + '\n  switches: ' + '  '.join(f'{t}={ps["switches"].get(t, 0)}'
-                                                for t in ('advance', 'back', 'skip', 'policy_on', 'policy_off'))
-                 + f"  rebounds={ps['rebounds']}  (per-episode timeline: report.json episodes[*].goal_events)\n")
+                 + '\n  switches: ' + '  '.join(f'{t}={v}' for t, v in ps['switches'].items())
+                 + '\n  (per-episode timeline: report.json episodes[*].goal_events)\n')
     text += ('\nmean_box ±SE / 95% CI: uncertainty of the mean (t-interval). Two runs differ only if their\n'
              'difference is resolved: python -m assignment.training.planning.compare RUN_A RUN_B\n'
              'Event columns: cumulative signals.events() counts over all episodes of that row.\n')
@@ -517,15 +555,19 @@ def main():
     p.add_argument('--goals', type=Path, default=DEFAULT_GOALS)
 
     p.add_argument('--kind', choices=KINDS, default='goal',
-                   help='Planner; a -rA/-rB suffix adds reachability gating (A: skip forward; B: fall back one subgoal first)')
+                   help='Planner; a -recover suffix adds box-loss recovery driven by hand-state labels')
     p.add_argument('--candidates', type=int, default=16, help='Candidate chunks per replanning step (goal kinds)')
     p.add_argument('--execute', type=int, default=1, help='Blocks to execute per replanning step')
     p.add_argument('--generate', type=int, default=None, help='Blocks to generate per candidate (default: policy horizon)')
     p.add_argument('--n-steps', type=int, default=10, help='Diffusion sampling steps')
     p.add_argument('--tau', type=float, default=0.25, help='Goal advancement threshold (goal kinds)')
-    p.add_argument('--tau-reach', type=float, default=0.15,
-                   help='Reachability threshold (-rA/-rB kinds): g_j is reachable if some unguided prior rollout '
-                        'gets within tau_reach * ||g_j - g_{j-1}||^2 of it')
+    p.add_argument('--recover-labels', choices=('probe', 'oracle'), default='probe',
+                   help='-recover kinds: hand-state labels from the latent probes, or simulator ground truth '
+                        '(subgoals from --goal-labels, current state from the simulator)')
+    p.add_argument('--probe-holding', type=Path, default=DEFAULT_PROBES[0], help='holding probe (-recover, probe labels)')
+    p.add_argument('--probe-contact', type=Path, default=DEFAULT_PROBES[1], help='contact probe (-recover, probe labels)')
+    p.add_argument('--goal-labels', type=Path, default=DEFAULT_GOAL_LABELS,
+                   help='subgoal ground truth from goal_labels.py (-recover, oracle labels)')
     p.add_argument('--guide-alpha', type=float, default=0.1, help='DPS guidance strength (dps kind)')
     p.add_argument('--guide-start', type=float, default=0.5, help='DPS: only guide when t <= this (dps kind)')
     p.add_argument('--opt-steps', type=int, default=5, help='Noise-opt: Adam iterations (nopt kind)')
@@ -540,6 +582,9 @@ def main():
     p.add_argument('--horizon', type=int, default=1795)
     p.add_argument('--resolution', type=int, default=128)
 
+    p.add_argument('--save-latents', action='store_true',
+                   help='Save per-frame latents + privileged labels (holding/contact/...) and events to '
+                        'planning_eval/RUN/latents/scene_<seed>_s<sample_seed>.npz (probe training data)')
     p.add_argument('--videos', type=int, default=10, help='Number of episodes to record')
     p.add_argument('--gpus', default='0')
     p.add_argument('--workers', type=int, default=8)
@@ -609,7 +654,8 @@ def main():
             record_video = (si == 0)
             jobs = [(args.kind, str(args.checkpoint), wm, agent_config, s, task, args.resolution,
                      str(video_dir / f'scene_{s}.mp4') if (record_video and i in video_indices) else None,
-                     goals_path, sample_seed)
+                     goals_path, sample_seed,
+                     str(out_dir / 'latents' / f'scene_{s}_s{sample_seed}.npz') if args.save_latents else None)
                     for i, s in enumerate(seeds)]
 
             futures = [pool.submit(run_episode, job) for job in jobs]

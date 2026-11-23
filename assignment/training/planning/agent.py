@@ -60,6 +60,7 @@ class LatentPolicyAgent:
         x = torch.from_numpy(np.ascontiguousarray(frame)).to(self.device)[None, None]
         with self._autocast():
             z = self.encoder.encode(x)[0, 0].float()
+        self.last_z = z  # raw (unnormalised) latent of this frame, for data logging
         self.history = (self.history+[(z-self.z_mean)/self.z_std])[-self.policy.cfg.context:]
         if not self.queue:
             ctx = [self.history[0]]*(self.policy.cfg.context-len(self.history))+self.history
@@ -72,13 +73,53 @@ class LatentPolicyAgent:
 
 
 # Plan modes recorded in GoalPlanningAgent.trace (one entry per replanning step).
-#   guided    : chase the active subgoal g_m (no reachability gating, or g_m reachable)
-#   back      : g_m unreachable, fell back to g_{m-1} (variant B only), then guided
-#   skip      : g_m (and g_{m-1} for B) unreachable, jumped to the nearest reachable later subgoal
-#   stuck     : no subgoal reachable -> pure policy (first unguided prior sample)
-#   exhausted : the last subgoal has been reached -> pure policy for the rest of the episode
-MODES = ('guided', 'back', 'skip', 'stuck', 'exhausted')
-POLICY_MODES = ('stuck', 'exhausted')
+#   guided    : plan towards the active subgoal g_m
+#   exhausted : (-recover only) no subgoal left to chase -> pure policy for the rest of the episode
+MODES = ('guided', 'exhausted')
+POLICY_MODES = ('exhausted',)
+
+# Subgoal frame types for the -recover planners (from hand-state labels h_j, c_j of each subgoal).
+FREE, GRASP, CARRY, PLACE = 'free', 'grasp', 'carry', 'place'
+
+
+def frame_types(hold, contact):
+    """Type of each subgoal: carry if held (h=1); place if in contact and the previous one was held;
+    grasp if in contact otherwise; free if no contact."""
+    types = []
+    for j, (h, c) in enumerate(zip(hold, contact)):
+        if h:
+            types.append(CARRY)
+        elif c and j and hold[j-1]:
+            types.append(PLACE)
+        elif c:
+            types.append(GRASP)
+        else:
+            types.append(FREE)
+    return types
+
+
+def segments(types):
+    """Split subgoals into per-box segments. Returns (segs, seg_of): segs is a list of dicts
+    {start, end, first_carry, approach} and seg_of[j] the segment of subgoal j (-1 for free frames).
+    A segment starts at a grasp/carry frame that follows a free/place frame (or the first frame) and
+    runs over its grasp, carry and place frames; approach is the free frame right before it (the hand
+    moving towards that box), or its first frame if there is none."""
+    segs, seg_of = [], [-1]*len(types)
+    for j, t in enumerate(types):
+        if t == FREE:
+            continue
+        new = t in (GRASP, CARRY) and (j == 0 or types[j-1] in (FREE, PLACE))
+        if new or not segs:
+            if t == PLACE and not segs:   # a lone place frame at the start: treat as free
+                continue
+            approach = j-1 if j > 0 and types[j-1] == FREE else j
+            segs.append(dict(start=j, end=j, first_carry=None, approach=approach))
+        s = segs[-1]
+        s['end'] = j
+        if t == CARRY and s['first_carry'] is None:
+            s['first_carry'] = j
+        seg_of[j] = len(segs)-1
+    return segs, seg_of
 
 
 class GoalPlanningAgent(LatentPolicyAgent):
@@ -97,49 +138,172 @@ class GoalPlanningAgent(LatentPolicyAgent):
     while ||z - g_m||_2^2 < tau * ||g_m - g_{m-1}||_2^2, with g_{-1} the latent of init_frame.
     Call reset(goal_frames, init_frame, seed) per episode and step(frame) every STRIDE steps.
 
-    Reachability gating (reach='A' or 'B'): before planning, `candidates` unguided prior chunks
-    are rolled out in the world model, and subgoal g_j counts as reachable if some imagined latent
-    gets within tau_reach * gap_j of it, i.e. min_{b,t} ||z_hat_t^(b) - g_j||^2 < tau_reach*gap_j
-    (the real-state advancement test applied to imagined states, with its own threshold). Then:
-      g_m reachable                          -> keep m, plan towards g_m
-      (B only) else g_{m-1} reachable        -> m <- m-1, plan towards it
-      else some later g_j reachable          -> m <- smallest such j (skip), plan towards it
-      else                                   -> pure policy: execute the first prior sample
-    Once the last subgoal is reached by the real state, the agent runs the pure policy.
-    For the unguided planner the probe chunks are the candidates (no extra cost); for guided
-    subclasses (DPS) the probe is used only for the reachability test and never executed while
-    a subgoal is active, so the candidate pool matches the ungated planner.
+    Failure recovery (recover=True). Every subgoal gets hand-state labels h_j (box lifted and held)
+    and c_j (hand pressing a box), from probes on its latent (recover_labels='probe') or given
+    ground truth (reset(..., goal_labels=(h, c)), 'oracle'), and a type free/grasp/carry/place
+    (frame_types); consecutive grasp/carry/place frames form one segment per box (segments). Each
+    step, with H, C the current hand state (probes on z_k, or step(frame, truth=(h, c)) for the
+    oracle), each debounced (changes only after 2 consecutive agreeing frames):
+      if H and type[m] in (grasp, carry): segment(m).had_hold = True
+      if type[m] in (free, grasp) and H just became 1 (a box was lifted; a box still carried from
+                                                the previous segment does not count):
+                                                catch up: m <- first carry frame of the first
+                                                not-abandoned segment from here on
+      elif type[m] == carry and had_hold and not H and not C:
+                                                box gone (dropped, or placed while the index lags):
+                                                abandon the segment, m <- approach frame of the next
+                                                not-abandoned segment (logged as reason 'lost')
+      elif type[m] == place and not C:          released (placed or dropped): same jump
+      then the tau advance, except that it may not enter a carry frame while not H.
+    When no segment is left to jump to, the agent runs the pure policy (the abandoned boxes are
+    left to the policy).
     """
 
     guided = False  # True when _propose steers samples towards the goal (DPS, noise-opt)
+    recover, recover_labels, probes = False, 'probe', None  # failure recovery off by default
 
     def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, scoring='endpoint',
-                 reach=None, tau_reach=None, **kwargs):
+                 recover=False, recover_labels='probe', probe_holding=None, probe_contact=None, **kwargs):
         super().__init__(policy_path, device, **kwargs)
-        if reach not in (None, 'A', 'B'):
-            raise ValueError(f"reach must be None, 'A' or 'B', got {reach!r}")
         self.candidates, self.tau = candidates, tau
         self.scoring = scoring
-        self.reach = reach
-        self.tau_reach = tau if tau_reach is None else tau_reach
+        self.recover, self.recover_labels = recover, recover_labels
+        self.probes = None
+        if recover and recover_labels == 'probe':
+            from assignment.training.planning.probe import HoldingProbe
+            if not (probe_holding and probe_contact):
+                raise ValueError('recover with probe labels needs probe_holding and probe_contact')
+            self.probes = (HoldingProbe(probe_holding, device), HoldingProbe(probe_contact, device))
+        elif recover and recover_labels != 'oracle':
+            raise ValueError(f"recover_labels must be 'probe' or 'oracle', got {recover_labels!r}")
         self.goals = None
 
-    def reset(self, goal_frames=None, init_frame=None, seed=None):
+    def reset(self, goal_frames=None, init_frame=None, seed=None, goal_labels=None):
         if goal_frames is not None and init_frame is None:
             raise ValueError('init_frame is required with goal_frames')
         super().reset(seed)
         self.frames, self.executed, self.index = [], [], 0
         self.last_distance = self.goals = self.gap = None
         self.exhausted, self.calls, self.trace = False, 0, []
-        # Switch log (see _record_switches): goal_events, effective mode at the last plan, highest
-        # index reached, rebound count, and bookkeeping for the current step / policy stretch.
-        self.goal_events, self.mode, self.max_index, self.rebounds = [], 'guided', 0, 0
-        self.last_skip_call, self._policy_start, self._advances, self._ratios = None, None, [], None
-        self.last_rebound_call, self.reach_trace, self._z = None, [], None
+        self.goal_events, self.mode, self.reach_trace, self._z, self._advances = [], 'guided', [], None, []
+        self.recover_trace, self.last_event = [], {}
         if goal_frames is not None:
             self.goals = self._encode(np.asarray(goal_frames))
             prev = torch.cat([self._encode(np.asarray(init_frame)[None]), self.goals[:-1]])
             self.gap = (self.goals-prev).square().sum(-1)
+            if self.recover:
+                self._init_recover(goal_labels)
+
+    # ---- failure recovery ---------------------------------------------------------------------
+
+    def _probe(self, z):
+        """(p_hold, p_contact, raw_hold, raw_contact) for latents z (n, d)."""
+        ph, pc = (p.prob(z[:, None]) for p in self.probes)
+        return ph, pc, ph >= self.probes[0].threshold, pc >= self.probes[1].threshold
+
+    def _init_recover(self, goal_labels):
+        if goal_labels is not None:
+            h, c = (np.asarray(x).astype(bool).tolist() for x in goal_labels)
+            self.goal_label_probs = None
+        elif self.probes is not None:
+            ph, pc, h, c = self._probe(self.goals)
+            h, c = h.tolist(), c.tolist()
+            self.goal_label_probs = (ph.tolist(), pc.tolist())
+        else:
+            raise ValueError("recover_labels='oracle' needs reset(..., goal_labels=(hold, contact))")
+        if len(h) != len(self.goals):
+            raise ValueError(f'{len(h)} goal labels for {len(self.goals)} subgoals')
+        self.goal_hold, self.goal_contact = h, c
+        self.types = frame_types(h, c)
+        segs, self.seg_of = segments(self.types)
+        self.segs = [dict(s, had_hold=False, abandoned=False) for s in segs]
+        self.H = self.C = None
+        self._raw = {'H': [], 'C': []}
+        self._blocked = False
+
+    def _debounce(self, key, raw, current):
+        hist = self._raw[key] = (self._raw[key]+[bool(raw)])[-2:]
+        if current is None:
+            return bool(raw)
+        if len(hist) == 2 and hist[0] == hist[1] != current:
+            return hist[1]
+        return current
+
+    def _event(self, kind, frm, to, **extra):
+        self.goal_events.append({'step': self.calls*STRIDE, 'type': kind, 'from': frm, 'to': to, **extra})
+        self.last_event[kind] = self.calls
+
+    def _segment_from(self, j):
+        """Index of the segment of subgoal j, or for a free frame the first segment after it."""
+        if self.seg_of[j] >= 0:
+            return self.seg_of[j]
+        return next((k for k, s in enumerate(self.segs) if s['start'] > j), len(self.segs))
+
+    def _jump_next(self, s, reason):
+        """Leave segment s: go to the approach frame of the next not-abandoned segment, or pure policy."""
+        frm = self.index
+        nxt = next((k for k in range(s+1, len(self.segs)) if not self.segs[k]['abandoned']), None)
+        if nxt is None:
+            self.exhausted = True
+            self._event('segment_end', frm, frm, reason=reason, segment=s, next=None)
+        else:
+            self.index = max(self.index, self.segs[nxt]['approach'])
+            self._event('segment_end', frm, self.index, reason=reason, segment=s, next=nxt)
+
+    def _recover_update(self, z, truth):
+        if truth is not None:
+            raw_h, raw_c = bool(truth[0]), bool(truth[1])
+            p_h, p_c = float(raw_h), float(raw_c)
+        else:
+            ph, pc, rh, rc = self._probe(z[None])
+            p_h, p_c, raw_h, raw_c = float(ph[0]), float(pc[0]), bool(rh[0]), bool(rc[0])
+        prev_h = bool(self.H)
+        self.H = H = self._debounce('H', raw_h, self.H)
+        self.C = C = self._debounce('C', raw_c, self.C)
+        picked = H and not prev_h  # a box was just lifted (rising edge, not a box still carried)
+        if not self.exhausted:
+            m = self.index
+            t, s = self.types[m], self.seg_of[m]
+            if H and t in (GRASP, CARRY):
+                self.segs[s]['had_hold'] = True
+            if t in (FREE, GRASP):
+                if picked:  # just lifted a box while the subgoal is still before the lift: catch up
+                    k0 = self._segment_from(m)
+                    k = next((k for k in range(k0, len(self.segs))
+                              if not self.segs[k]['abandoned'] and self.segs[k]['first_carry'] is not None), None)
+                    if k is not None and self.segs[k]['first_carry'] > m:
+                        self.index = self.segs[k]['first_carry']
+                        self.segs[k]['had_hold'] = True
+                        self._event('catch_up', m, self.index, segment=k)
+            elif t == CARRY:
+                if self.segs[s]['had_hold'] and not H and not C:
+                    self.segs[s]['abandoned'] = True
+                    self._jump_next(s, 'lost')
+            elif t == PLACE and not C:
+                self._jump_next(s, 'released')
+        if not self.exhausted:
+            # tau advance, but never into a carry frame without a box in hand
+            blocked = False
+            while self.index < len(self.goals)-1:
+                d = (z-self.goals[self.index]).square().sum()
+                if not d < self.tau*self.gap[self.index]:
+                    break
+                if self.types[self.index+1] == CARRY and not H:
+                    blocked = True
+                    if not self._blocked:
+                        self._event('advance_blocked', self.index, self.index+1,
+                                    ratio=round(float(d/self.gap[self.index]), 4))
+                    break
+                self._advances.append((self.index, round(float(d/self.gap[self.index]), 4)))
+                self.index += 1
+            self._blocked = blocked
+            if self.index == len(self.goals)-1 and \
+                    (z-self.goals[self.index]).square().sum() < self.tau*self.gap[self.index]:
+                self.exhausted = True
+        self.recover_trace.append([self.calls*STRIDE, self.index, self.types[self.index], int(H), int(C),
+                                   round(p_h, 3), round(p_c, 3)])
+
+    # ---- goal index ---------------------------------------------------------------------------
 
     def goal_index(self, z):
         while self.index < len(self.goals)-1:
@@ -196,27 +360,6 @@ class GoalPlanningAgent(LatentPolicyAgent):
         blocks = self._sample_prior(n)
         return blocks, (self._predict(blocks) if n > 1 else None)
 
-    def _reselect(self, pred):
-        """Reachability gating on prior rollouts `pred`; may move self.index. Returns (mode, ratio)
-        where ratio = min_{b,t} ||z_hat - g_m||^2 / gap_m for the pre-gating index m."""
-        m = self.index
-        r = (pred[:, :, None]-self.goals[None, None]).square().sum(-1).amin(dim=(0, 1))
-        ok = (r < self.tau_reach*self.gap).tolist()
-        self._ratios = (r/self.gap).tolist()
-        ratio = self._ratios[m]
-        if self.exhausted:
-            return 'exhausted', ratio
-        if ok[m]:
-            return 'guided', ratio
-        if self.reach == 'B' and m > 0 and ok[m-1]:
-            self.index = m-1
-            return 'back', ratio
-        later = [j for j in range(m+1, len(ok)) if ok[j]]
-        if later:
-            self.index = later[0]
-            return 'skip', ratio
-        return 'stuck', ratio
-
     def _log_reach(self, pred):
         """Diagnostics for calibrating reachability signals (read-only: no RNG, no state change).
 
@@ -239,91 +382,59 @@ class GoalPlanningAgent(LatentPolicyAgent):
             rj.get(m-1), rj[m], rj.get(m+1), round(float(d[0, k]/gap[m]), 4), int(d[:, k].argmin())])
 
     def _plan(self):
-        """Choose one chunk (generate, action_dim) of normalised actions; returns (chunk, mode, ratio)."""
+        """Choose one chunk (generate, action_dim) of normalised actions; returns (chunk, mode)."""
+        if self.recover and self.exhausted:  # nothing left to chase: pure policy
+            self.last_distance = None
+            return self._sample_prior(1)[0], 'exhausted'
         n = self.candidates
-        if not self.reach:
-            blocks, pred = self._propose(n)
-            mode, ratio = 'guided', None
-            if not self.guided and pred is not None:  # candidates are unguided prior samples
-                self._log_reach(pred)
-        else:
-            probe = self._sample_prior(n)
-            probe_pred = self._predict(probe)
-            self._log_reach(probe_pred)
-            mode, ratio = self._reselect(probe_pred)
-            if mode in POLICY_MODES:
-                self.last_distance = None
-                return probe[0], mode, ratio
-            if self.guided:
-                # The probe only decides reachability; it never competes with the guided candidates.
-                blocks, pred = self._propose(n)
-            else:
-                blocks, pred = probe, probe_pred
+        blocks, pred = self._propose(n)
+        if not self.guided and pred is not None:  # candidates are unguided prior samples
+            self._log_reach(pred)
         best = 0
         if len(blocks) > 1:
             self.last_distance = self._score_pred(pred)
             best = int(self.last_distance.argmin())
-        return blocks[best], mode, ratio
+        return blocks[best], 'guided'
 
-    def _record_switches(self, pre, mid, mode, ratio):
-        """Append subgoal-switch / mode-change events of this step to self.goal_events.
-
-        pre: index before this step's real-state check, mid: after it, self.index: after gating.
-        mode: this plan's mode (None when no replanning happened this step). Event types:
+    def _record_switches(self, mode):
+        """Log this step's real-state advances, and a policy_on event when pure policy starts.
           advance    real state passed the tau test: g_from -> g_to (ratio = ||z-g_from||^2/gap)
-          back/skip  reachability gating moved the index (ratio_from/ratio_to = min imagined
-                     distance / gap of the old and new subgoal)
-          policy_on  pure policy starts (reason 'stuck' or 'exhausted'; ratio = best imagined
-                     distance / gap of g_m)
-          policy_off guidance resumes (duration = env steps spent in pure policy)
-        An advance immediately undone by a 'back' to the same index in the same step (variant B,
-        real state looks like g_{m-1} but g_m is unreachable) is not logged; it counts as a rebound.
-        """
-        step, post, add = self.calls*STRIDE, self.index, self.goal_events.append
-        if mode == 'back' and post == pre and mid == pre+1:
-            self.rebounds += 1
-            self.last_rebound_call = self.calls
-        else:
-            for frm, r in self._advances:
-                add({'step': step, 'type': 'advance', 'from': frm, 'to': frm+1, 'ratio': r})
-            if mode in ('back', 'skip'):
-                add({'step': step, 'type': mode, 'from': mid, 'to': post,
-                     'ratio_from': round(self._ratios[mid], 4), 'ratio_to': round(self._ratios[post], 4)})
+          policy_on  pure policy starts (-recover: no segment left)
+        The -recover planners also log catch_up / segment_end / advance_blocked (_recover_update)."""
+        step = self.calls*STRIDE
+        for frm, r in self._advances:
+            self.goal_events.append({'step': step, 'type': 'advance', 'from': frm, 'to': frm+1, 'ratio': r})
         if mode is not None:
-            prev = self.mode
-            if mode in POLICY_MODES and mode != prev:
-                add({'step': step, 'type': 'policy_on', 'from': post, 'to': post, 'reason': mode,
-                     'ratio': None if ratio is None else round(ratio, 4)})
-                if prev not in POLICY_MODES:
-                    self._policy_start = step
-            elif mode not in POLICY_MODES and prev in POLICY_MODES:
-                add({'step': step, 'type': 'policy_off', 'from': post, 'to': post,
-                     'duration': step-self._policy_start})
-            if mode == 'skip':
-                self.last_skip_call = self.calls
+            if mode in POLICY_MODES and self.mode not in POLICY_MODES:
+                self._event('policy_on', self.index, self.index, reason=mode)
             self.mode = mode
-        self.max_index = max(self.max_index, post)
 
     @torch.no_grad()
-    def step(self, frame):
+    def step(self, frame, truth=None):
+        """truth: (holding, contact) ground truth of the current hand state, used instead of the
+        probes when recover_labels='oracle'."""
         if self.goals is None:
             raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
         z = self._encode(frame[None])[0]
         ctx = self.encoder.cfg.context
         self.frames = (self.frames+[z])[-ctx:]
         self.history = (self.history+[(z-self.z_mean)/self.z_std])[-self.policy.cfg.context:]
-        pre, self._advances, self._z = self.index, [], z
-        self.goal_index(z)
-        mid = self.index
+        self.last_z = z  # raw latent of this frame, for data logging
+        self._advances, self._z = [], z
+        if self.recover:
+            if self.recover_labels == 'oracle' and truth is None:
+                raise ValueError("recover_labels='oracle' needs step(frame, truth=(holding, contact))")
+            self._recover_update(z, truth if self.recover_labels == 'oracle' else None)
+        else:
+            self.goal_index(z)
+        mode = None
         if not self.queue:
-            chunk, mode, ratio = self._plan()
-            # (env step at planning time, active subgoal index, mode, ratio r_m/gap_m or None)
-            self.trace.append((self.calls*STRIDE, self.index, mode, None if ratio is None else round(ratio, 4)))
-            self._record_switches(pre, mid, mode, ratio)
+            chunk, mode = self._plan()
+            # (env step at planning time, active subgoal index, mode, unused)
+            self.trace.append((self.calls*STRIDE, self.index, mode, None))
             raw = np.clip(chunk[:self.execute].detach().cpu().numpy()*self.a_std+self.a_mean, -1, 1)
             self.queue = list(raw.reshape(-1, STRIDE, RAW_ACTION_DIM))
-        else:  # no replanning this step (execute > 1): only real-state advances can happen
-            self._record_switches(pre, mid, None, None)
+        self._record_switches(mode)
         self.calls += 1
         block = self.queue.pop(0)
         self.executed.append(torch.from_numpy((block.reshape(-1)-self.a_mean)/self.a_std).to(self.device))
@@ -426,8 +537,8 @@ class NoiseOptGoalAgent(GuidedGoalAgent):
     regularisation keeps a^T near the N(0,I) prior, constraining the
     generated actions to remain within the policy's support.
     """
-    # TODO: reachability gating (reach='A'/'B') is not validated for noise-opt; evaluate.py rejects
-    # nopt-rA / nopt-rB for now.
+    # TODO: failure recovery (recover=True) is not validated for noise-opt; evaluate.py rejects
+    # nopt-recover / nopt-fwd-recover for now.
 
     def __init__(self, policy_path, device='cuda', candidates=4, tau=.25,
                  opt_steps=5, opt_lr=0.01, opt_lam=0.01, scoring='endpoint', **kwargs):
