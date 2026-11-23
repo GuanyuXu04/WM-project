@@ -8,23 +8,27 @@ from collections import Counter
 import json
 import multiprocessing as mp
 import os
-from concurrent.futures import ProcessPoolExecutor
+import signal
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 import subprocess
 import time
 
 import numpy as np
 
+from assignment.training.planning.compare import mean_se, t_ci
+
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_CHECKPOINT = PROJECT_ROOT / 'checkpoints/stack-baseline/df-smwm-c1-sigma04.pt'
 DEFAULT_WORLD_MODEL = PROJECT_ROOT / 'checkpoints/stack-baseline/smwm-c3.pt'
 DEFAULT_GOALS = PROJECT_ROOT / 'checkpoints/stack-baseline/goals-every80.npz'
 
-# MuJoCo's EGL renderer on NVIDIA is not bit-reproducible with MSAA >= 4 combined with shadow
-# mapping: re-rendering the *same* physics state yields +-1 pixel jitter, which the closed loop
-# amplifies into different actions. 2x MSAA (shadows kept) is bit-exact, same speed, and closest to
-# the default 4x image. Physics and agent inference are already deterministic on their own.
-RENDER_OFFSAMPLES = 2
+# Reproducibility note: physics and agent inference are bit-exact run to run, but MuJoCo's default
+# 4x-MSAA + shadow rendering on NVIDIA EGL is not (re-rendering an identical state gives +-1 pixel
+# jitter, amplified by the closed loop). Every deterministic alternative tested (2x/0x MSAA,
+# compositing, supersampling, other GL backends) shifts the encoder latents 20-30x more than that
+# jitter and measurably hurts the planners, so the original rendering is kept and run-to-run
+# variation is handled statistically (see compare.py).
 
 _worker = {}
 _goals = {}
@@ -42,7 +46,24 @@ def code_version():
     return commit + ('-dirty' if dirty else '')
 
 
+def _die_with_parent():
+    """Linux: have the kernel SIGKILL this worker as soon as the parent process dies, whatever the
+    reason (Ctrl-C, closed terminal, kill -9, crash), so no orphan keeps holding GPU memory."""
+    try:
+        import ctypes
+        libc = ctypes.CDLL('libc.so.6', use_errno=True)
+        libc.prctl(1, signal.SIGKILL)  # PR_SET_PDEATHSIG
+        if os.getppid() == 1:  # parent already gone before prctl took effect
+            os._exit(1)
+    except OSError:
+        pass
+
+
 def init_worker(counter, gpus):
+    # Ctrl-C reaches the whole process group; let only the parent react to it. It then terminates
+    # the workers itself, instead of each worker dying mid-CUDA/EGL call with its own traceback.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _die_with_parent()
     with counter.get_lock():
         rank = counter.value
         counter.value += 1
@@ -135,12 +156,8 @@ def run_episode(job):
     env = StackTaskEnv(task, seed)
     env.reset(('init', seed))
     env.env.resolution = resolution
-    if env.env.renderer is not None:  # offsamples is read when the GL context is created
-        env.env.renderer.close()
-        env.env.renderer = None
-    env.env.model.vis.quality.offsamples = RENDER_OFFSAMPLES
-    # Running digest of (physics state, frame, action) at every replanning step: two runs are
-    # identical iff their traces match.
+    # Running digest of (physics state, frame, action) at every replanning step (diagnostic: two
+    # episodes followed the same trajectory iff their traces match).
     trace = hashlib.md5()
     state_buf = np.empty(mujoco.mj_stateSize(env.env.model, mujoco.mjtState.mjSTATE_INTEGRATION))
     max_placed, first_placement, ground, info, success = 0, None, 0, {}, False
@@ -184,7 +201,7 @@ def run_episode(job):
         Path(video).parent.mkdir(parents=True, exist_ok=True)
         write_video(Path(video), [f[None] for f in frames], STRIDE)
     goal_info = dict(goal_index=agent.index, goals=len(goal_frames)) if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') else {}
-    return dict(scene_seed=seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
+    return dict(scene_seed=seed, sample_seed=sample_seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
                 final_count=int(info.get('count', 0)), first_placement_step=first_placement,
                 ground_falls=int(ground), grasp_steps=int(touched), lifted_steps=int(lifted),
                 stage_steps=stage_steps, event_counts=event_counts(found),
@@ -215,6 +232,8 @@ def summarize(results, target):
         grasped=sum(r['grasp_steps'] > 0 for r in results) / n,
         lifted=sum(r['lifted_steps'] >= 5 for r in results) / n,
         mean_max_placed=float(np.mean([r['max_placed'] for r in results])),
+        mean_max_placed_se=mean_se([r['max_placed'] for r in results])[1],
+        mean_max_placed_ci95=list(t_ci([r['max_placed'] for r in results], .95)),
         mean_steps_success=(float(np.mean([r['steps'] for r in results if r['success']]))
                             if any(r['success'] for r in results) else None),
         ground_fall_episodes=sum(r['ground_falls'] > 0 for r in results) / n,
@@ -254,8 +273,42 @@ def fmt_eta(seconds):
     return f'{int(seconds // 3600)}h{int(seconds % 3600 // 60):02d}m'
 
 
-def save_outputs(out_dir, per_seed_results, target, kind, agent_config, seeds, task, interrupted=False):
-    """Write result.txt and report.json from whatever results have been collected."""
+def _kill_workers(pool, timeout=5.):
+    """Stop all pool workers now (in-flight episodes are discarded): SIGTERM, then SIGKILL."""
+    procs = list((getattr(pool, '_processes', None) or {}).values())
+    for p in procs:
+        if p.is_alive():
+            p.terminate()
+    deadline = time.time() + timeout
+    for p in procs:
+        p.join(max(0., deadline - time.time()))
+        if p.is_alive():
+            p.kill()
+            p.join(1.)
+
+
+def _write_atomic(path, text):
+    """Write via a temp file + rename so a kill mid-write never leaves a truncated file."""
+    tmp = path.with_name(path.name + '.tmp')
+    with open(tmp, 'w') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, path)
+
+
+_commit = []
+
+
+def save_outputs(out_dir, per_seed_results, target, kind, agent_config, seeds, task, interrupted=False,
+                 status=None):
+    """Write result.txt and report.json from whatever results have been collected.
+
+    status: 'running' (checkpoint after each finished episode), 'interrupted', or 'complete'.
+    """
+    status = status or ('interrupted' if interrupted else 'complete')
+    if not _commit:
+        _commit.append(code_version())
     sample_seeds = list(per_seed_results.keys())
     seed_summaries = []
     for ss in sample_seeds:
@@ -274,38 +327,43 @@ def save_outputs(out_dir, per_seed_results, target, kind, agent_config, seeds, t
     short = dict(grasp_attempt='attempt', grasp_failure='g_fail', placement='place', ground_fall='gnd_fall')
     names = [short.get(k, k) for k in EVENTS]
     header = (f'{"seed":>6}  {"episodes":>8}  {">=1":>6}  {">=2":>6}  {">=3":>6}  {"4":>6}  {"Grasp":>6}  '
-              f'{"mean_box":>8}' + ''.join(f'  {m:>8}' for m in names))
+              f'{"mean_box":>8}  {"±SE":>6}  {"95% CI":>14}' + ''.join(f'  {m:>8}' for m in names))
     sep = '-' * len(header)
 
     def line(name, summ):
         r = summ['reached']
+        lo, hi = summ['mean_max_placed_ci95']
         ev = summ['event_totals']
         return (f'{name:>6}  {summ["episodes"]:>8}  {r["placed>=1"]:>6.3f}  {r["placed>=2"]:>6.3f}  '
                 f'{r["placed>=3"]:>6.3f}  {r[f"placed>={target}"]:>6.3f}  {summ["grasped"]:>6.3f}  '
-                f'{summ["mean_max_placed"]:>8.3f}' + ''.join(f'  {ev[k]:>8d}' for k in EVENTS) + '\n')
+                f'{summ["mean_max_placed"]:>8.3f}  {summ["mean_max_placed_se"]:>6.3f}  '
+                f'[{lo:5.2f}, {hi:5.2f}]' + ''.join(f'  {ev[k]:>8d}' for k in EVENTS) + '\n')
 
-    with open(out_dir / 'result.txt', 'w') as f:
-        if interrupted:
-            f.write('# PARTIAL (interrupted)\n')
-        f.write(header + '\n')
-        f.write(sep + '\n')
-        for ss, summ in zip(sample_seeds, seed_summaries):
-            if summ is not None:
-                f.write(line(ss, summ))
-        if len(sample_seeds) > 1:
-            f.write(sep + '\n')
-            f.write(line('all', overall))
-        f.write('\nEvent columns: cumulative signals.events() counts over all episodes of that row.\n')
+    text = ''
+    if status == 'running':
+        text += f'# PARTIAL (still running: {len(all_results)} episodes finished)\n'
+    elif status == 'interrupted':
+        text += f'# PARTIAL (interrupted: {len(all_results)} episodes finished)\n'
+    text += header + '\n' + sep + '\n'
+    for ss, summ in zip(sample_seeds, seed_summaries):
+        if summ is not None:
+            text += line(ss, summ)
+    if len(sample_seeds) > 1:
+        text += sep + '\n' + line('all', overall)
+    text += ('\nmean_box ±SE / 95% CI: uncertainty of the mean (t-interval). Two runs differ only if their\n'
+             'difference is resolved: python -m assignment.training.planning.compare RUN_A RUN_B\n'
+             'Event columns: cumulative signals.events() counts over all episodes of that row.\n')
+    _write_atomic(out_dir / 'result.txt', text)
 
     report = dict(
-        commit=code_version(), kind=kind, config=agent_config,
+        commit=_commit[0], kind=kind, config=agent_config,
         seeds=[seeds[0], seeds[-1]] if seeds else [], task=task,
-        interrupted=interrupted,
+        status=status, interrupted=status != 'complete', completed_episodes=len(all_results),
         summary=overall,
         seed_summaries=[s for s in seed_summaries if s is not None],
         episodes=all_results,
     )
-    (out_dir / 'report.json').write_text(json.dumps(report, indent=1))
+    _write_atomic(out_dir / 'report.json', json.dumps(report, indent=1))
 
 
 def main():
@@ -362,7 +420,6 @@ def main():
 
     run_config = {k: _rel(v) for k, v in vars(args).items()}
     run_config['commit'] = code_version()
-    run_config['render_offsamples'] = RENDER_OFFSAMPLES
     (out_dir / 'run_config.json').write_text(json.dumps(run_config, indent=2))
 
     from assignment.training.data.signals import scene_split
@@ -391,31 +448,46 @@ def main():
     target = args.target_count
 
     per_seed_results = {}
-    interrupted = False
+    interrupted = True  # cleared only if every episode finishes; any exception saves as partial
+    futures = []
 
+    # Closing the terminal sends SIGHUP and `kill` sends SIGTERM; both would otherwise end the process
+    # without running `finally`. Treat them like Ctrl-C so the partial results get written.
+    def _stop(signum, frame):
+        raise KeyboardInterrupt
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, _stop)
+
+    pool = ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=init_worker,
+                               initargs=(ctx.Value('i', 0), gpus))
     try:
-        with ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=init_worker,
-                                 initargs=(ctx.Value('i', 0), gpus)) as pool:
-            for si, sample_seed in enumerate(args.seed):
-                video_dir = out_dir / 'video'
-                record_video = (si == 0)
-                jobs = [(args.kind, str(args.checkpoint), wm, agent_config, s, task, args.resolution,
-                         str(video_dir / f'scene_{s}.mp4') if (record_video and i in video_indices) else None,
-                         goals_path, sample_seed)
-                        for i, s in enumerate(seeds)]
+        for si, sample_seed in enumerate(args.seed):
+            video_dir = out_dir / 'video'
+            record_video = (si == 0)
+            jobs = [(args.kind, str(args.checkpoint), wm, agent_config, s, task, args.resolution,
+                     str(video_dir / f'scene_{s}.mp4') if (record_video and i in video_indices) else None,
+                     goals_path, sample_seed)
+                    for i, s in enumerate(seeds)]
 
-                futures = [pool.submit(run_episode, job) for job in jobs]
-                results = [None] * len(jobs)
-                placed_so_far, grasp_so_far, done = [], 0, 0
-                total = len(jobs)
-                t0 = time.time()
+            futures = [pool.submit(run_episode, job) for job in jobs]
+            index = {f: i for i, f in enumerate(futures)}
+            results = [None] * len(jobs)
+            per_seed_results[sample_seed] = results  # filled in place, so every checkpoint sees it
+            placed_so_far, grasp_so_far, done = [], 0, 0
+            total = len(jobs)
+            t0 = time.time()
 
-                if multi_seed:
-                    print(f'\n--- seed {sample_seed} ---', flush=True)
+            if multi_seed:
+                print(f'\n--- seed {sample_seed} ---', flush=True)
 
-                for i, future in enumerate(futures):
-                    r = future.result()
-                    results[i] = r
+            for future in as_completed(futures):
+                results[index[future]] = future.result()
+                # Checkpoint every episode the moment it finishes (atomic write).
+                save_outputs(out_dir, per_seed_results, target, args.kind, agent_config, seeds, task,
+                             status='running')
+                # Print in submission order so logs of two runs line up line by line.
+                while done < total and results[done] is not None:
+                    r = results[done]
                     done += 1
                     placed_so_far.append(r['max_placed'])
                     grasp_so_far += (r['grasp_steps'] > 0)
@@ -427,43 +499,52 @@ def main():
                     grasp = grasp_so_far / done
                     mean = sum(placed_so_far) / done
 
+                    finished = sum(x is not None for x in results)
                     elapsed = time.time() - t0
-                    eta = elapsed / done * (total - done)
+                    eta = elapsed / finished * (total - finished)
 
                     print(f'[{done:>{len(str(total))}}/{total}] '
                           f'scene={r["scene_seed"]}  placed={r["max_placed"]}  '
                           f'>=1 {ge1:.3f}  >=2 {ge2:.3f}  >=3 {ge3:.3f}  4 {eq4:.3f}  '
-                          f'G {grasp:.3f}  mean {mean:.2f}  '
-                          f'ETA {fmt_eta(eta)}  trace {r["trace"][:8]}', flush=True)
-                    ev = total_events([x for x in results if x is not None])
+                          f'G {grasp:.3f}  mean {mean:.2f}±{mean_se(placed_so_far)[1]:.2f}  '
+                          f'ETA {fmt_eta(eta)}', flush=True)
+                    ev = total_events(results[:done])
                     print('    events so far: ' + '  '.join(f'{k}={v}' for k, v in ev.items()), flush=True)
 
-                per_seed_results[sample_seed] = results
-                wall_s = round(time.time() - t0, 1)
-                completed = [r for r in results if r is not None]
-                summ = summarize(completed, target)
+            wall_s = round(time.time() - t0, 1)
+            summ = summarize(results, target)
 
-                print(f'seed={sample_seed} done  '
-                      f'>=1={summ["reached"]["placed>=1"]:.3f}  '
-                      f'>=2={summ["reached"]["placed>=2"]:.3f}  '
-                      f'>=3={summ["reached"]["placed>=3"]:.3f}  '
-                      f'4={summ["reached"][f"placed>={target}"]:.3f}  '
-                      f'Grasp={summ["grasped"]:.3f}  '
-                      f'mean_box={summ["mean_max_placed"]:.3f}  '
-                      f'wall={wall_s}s', flush=True)
-                print('    events total: ' + '  '.join(f'{k}={v}' for k, v in summ['event_totals'].items()),
-                      flush=True)
+            print(f'seed={sample_seed} done  '
+                  f'>=1={summ["reached"]["placed>=1"]:.3f}  '
+                  f'>=2={summ["reached"]["placed>=2"]:.3f}  '
+                  f'>=3={summ["reached"]["placed>=3"]:.3f}  '
+                  f'4={summ["reached"][f"placed>={target}"]:.3f}  '
+                  f'Grasp={summ["grasped"]:.3f}  '
+                  f'mean_box={summ["mean_max_placed"]:.3f}±{summ["mean_max_placed_se"]:.3f}  '
+                  f'95%CI=[{summ["mean_max_placed_ci95"][0]:.2f}, {summ["mean_max_placed_ci95"][1]:.2f}]  '
+                  f'wall={wall_s}s', flush=True)
+            print('    events total: ' + '  '.join(f'{k}={v}' for k, v in summ['event_totals'].items()),
+                  flush=True)
+        interrupted = False
 
     except KeyboardInterrupt:
-        interrupted = True
-        print('\n\nInterrupted — saving partial results...', flush=True)
         for f in futures:
             f.cancel()
+        _kill_workers(pool)
 
     finally:
+        for sig in (signal.SIGHUP, signal.SIGTERM):  # a second signal must not abort the final save
+            signal.signal(sig, signal.SIG_IGN)
         save_outputs(out_dir, per_seed_results, target, args.kind, agent_config, seeds, task, interrupted)
-        tag = ' (PARTIAL)' if interrupted else ''
-        print(f'\nResults{tag} saved to {out_dir}')
+        if interrupted:
+            _kill_workers(pool)  # also covers non-KeyboardInterrupt errors
+        pool.shutdown(wait=not interrupted, cancel_futures=True)
+        n = sum(r is not None for rs in per_seed_results.values() for r in rs)
+        try:  # stdout is gone if the terminal was closed
+            tag = f' (PARTIAL: {n} episodes)' if interrupted else ''
+            print(f'\nResults{tag} saved to {out_dir}', flush=True)
+        except OSError:
+            pass
 
 
 if __name__ == '__main__':
