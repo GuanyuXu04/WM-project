@@ -30,6 +30,23 @@ DEFAULT_GOALS = PROJECT_ROOT / 'checkpoints/stack-baseline/goals-every80.npz'
 # jitter and measurably hurts the planners, so the original rendering is kept and run-to-run
 # variation is handled statistically (see compare.py).
 
+# Base planners and their reachability-gated variants (<base>-rA / <base>-rB, see GoalPlanningAgent).
+BASE_GOAL_KINDS = ('goal', 'goal-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd')
+REACH_BASES = ('goal', 'goal-fwd', 'dps', 'dps-fwd')  # TODO: nopt / nopt-fwd reachability variants
+KINDS = ('df',) + BASE_GOAL_KINDS + tuple(f'{b}-r{v}' for b in REACH_BASES for v in 'AB')
+
+
+def parse_kind(kind):
+    """'dps-fwd-rB' -> ('dps-fwd', 'B'); 'goal' -> ('goal', None)."""
+    if kind[-3:] in ('-rA', '-rB'):
+        return kind[:-3], kind[-1]
+    return kind, None
+
+
+def is_goal_kind(kind):
+    return parse_kind(kind)[0] in BASE_GOAL_KINDS
+
+
 _worker = {}
 _goals = {}
 _deterministic_configured = False
@@ -90,28 +107,24 @@ def make_agent(kind, checkpoint, world_model, config):
     if key not in _worker:
         _worker.clear()
         from assignment.training.planning.agent import (
-            CEMGoalPlanningAgent, DPSGoalAgent, GoalPlanningAgent,
-            LatentPolicyAgent, NoiseOptGoalAgent,
+            DPSGoalAgent, GoalPlanningAgent, LatentPolicyAgent, NoiseOptGoalAgent,
         )
+        base, reach = parse_kind(kind)
+        if reach and base not in REACH_BASES:
+            raise NotImplementedError(f'reachability gating is not supported for {base} yet')  # TODO
         kwargs = dict(config)
         if world_model:
             kwargs.setdefault('world_model', world_model)
-        if kind == 'df':
+        if base == 'df':
             _worker[key] = LatentPolicyAgent(checkpoint, 'cuda', **kwargs)
-        elif kind in ('goal', 'goal-fwd'):
-            kwargs['scoring'] = 'forward' if kind == 'goal-fwd' else 'endpoint'
-            _worker[key] = GoalPlanningAgent(checkpoint, 'cuda', **kwargs)
-        elif kind in ('cem', 'cem-fwd'):
-            kwargs['scoring'] = 'forward' if kind == 'cem-fwd' else 'endpoint'
-            _worker[key] = CEMGoalPlanningAgent(checkpoint, 'cuda', **kwargs)
-        elif kind in ('dps', 'dps-fwd'):
-            kwargs['scoring'] = 'forward' if kind == 'dps-fwd' else 'endpoint'
-            _worker[key] = DPSGoalAgent(checkpoint, 'cuda', **kwargs)
-        elif kind in ('nopt', 'nopt-fwd'):
-            kwargs['scoring'] = 'forward' if kind == 'nopt-fwd' else 'endpoint'
-            _worker[key] = NoiseOptGoalAgent(checkpoint, 'cuda', **kwargs)
         else:
-            raise ValueError(kind)
+            kwargs['scoring'] = 'forward' if base.endswith('-fwd') else 'endpoint'
+            if reach:
+                kwargs['reach'] = reach
+            cls = {'goal': GoalPlanningAgent, 'dps': DPSGoalAgent, 'nopt': NoiseOptGoalAgent}.get(base.split('-')[0])
+            if cls is None:
+                raise ValueError(kind)
+            _worker[key] = cls(checkpoint, 'cuda', **kwargs)
     return _worker[key]
 
 
@@ -147,7 +160,7 @@ def run_episode(job):
 
     agent = make_agent(kind, checkpoint, world_model, config)
     goal_frames = None
-    if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd'):
+    if is_goal_kind(kind):
         goal_frames, init_frame = scene_goal_frames(goals, seed)
         agent.reset(goal_frames, init_frame, episode_seed)
     else:
@@ -200,13 +213,75 @@ def run_episode(job):
         from assignment.training.data.recording import write_video
         Path(video).parent.mkdir(parents=True, exist_ok=True)
         write_video(Path(video), [f[None] for f in frames], STRIDE)
-    goal_info = dict(goal_index=agent.index, goals=len(goal_frames)) if kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') else {}
+    goal_info = {}
+    if is_goal_kind(kind):
+        goal_info = dict(goal_index=agent.index, goals=len(goal_frames),
+                         plan_trace=[list(t) for t in agent.trace],
+                         plan_stats=plan_stats(agent.trace, found, step + 1))
     return dict(scene_seed=seed, sample_seed=sample_seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
                 final_count=int(info.get('count', 0)), first_placement_step=first_placement,
                 ground_falls=int(ground), grasp_steps=int(touched), lifted_steps=int(lifted),
                 stage_steps=stage_steps, event_counts=event_counts(found),
                 events=[dict(step=int(e['step']), event=e['event'], object=int(e['object'])) for e in found],
                 trace=trace.hexdigest(), agent_s=round(agent_s, 1), seconds=round(time.time() - start, 1))
+
+
+FAILURE_EVENTS = ('drop', 'grasp_failure', 'collapse')
+# A pure-policy ('stuck') stretch counts as failure recovery if a failure event happened inside it or
+# at most this many env steps before it starts (= one subgoal spacing / planning horizon).
+FAILURE_LOOKBACK = 80
+
+
+def plan_stats(trace, found, total_steps):
+    """Env steps spent per planning mode, with 'stuck' (no reachable subgoal) stretches split by
+    whether a failure event explains them. trace: agent.trace entries (step, index, mode, ratio)."""
+    from assignment.training.planning.agent import MODES
+    steps = dict.fromkeys(MODES, 0)
+    stuck_fail = stuck_nofail = seg_fail = seg_nofail = 0
+    fail_steps = [e['step'] for e in found if e['event'] in FAILURE_EVENTS]
+    seg = None  # [start, end) of the current stuck stretch
+
+    def close(seg):
+        nonlocal stuck_fail, stuck_nofail, seg_fail, seg_nofail
+        s, e = seg
+        if any(s - FAILURE_LOOKBACK <= f < e for f in fail_steps):
+            stuck_fail += e - s
+            seg_fail += 1
+        else:
+            stuck_nofail += e - s
+            seg_nofail += 1
+
+    for k, (t, _, mode, _) in enumerate(trace):
+        end = trace[k + 1][0] if k + 1 < len(trace) else total_steps
+        steps[mode] += end - t
+        if mode == 'stuck':
+            seg = [seg[0] if seg else t, end]
+        elif seg:
+            close(seg)
+            seg = None
+    if seg:
+        close(seg)
+    plans = Counter(m for _, _, m, _ in trace)
+    return dict(steps=steps, stuck_after_failure_steps=stuck_fail, stuck_no_failure_steps=stuck_nofail,
+                stuck_segments_after_failure=seg_fail, stuck_segments_no_failure=seg_nofail,
+                plans={m: int(plans[m]) for m in MODES})
+
+
+def total_plan_stats(results):
+    """Summed plan_stats over episodes, plus each mode's share of all env steps."""
+    rs = [r['plan_stats'] for r in results if r.get('plan_stats')]
+    if not rs:
+        return None
+    out = dict(steps={m: sum(r['steps'][m] for r in rs) for m in rs[0]['steps']},
+               plans={m: sum(r['plans'][m] for r in rs) for m in rs[0]['plans']})
+    for k in ('stuck_after_failure_steps', 'stuck_no_failure_steps',
+              'stuck_segments_after_failure', 'stuck_segments_no_failure'):
+        out[k] = sum(r[k] for r in rs)
+    total = sum(out['steps'].values()) or 1
+    out['step_share'] = {m: round(v / total, 4) for m, v in out['steps'].items()}
+    out['step_share']['stuck_after_failure'] = round(out['stuck_after_failure_steps'] / total, 4)
+    out['step_share']['stuck_no_failure'] = round(out['stuck_no_failure_steps'] / total, 4)
+    return out
 
 
 def event_counts(found):
@@ -238,23 +313,23 @@ def summarize(results, target):
                             if any(r['success'] for r in results) else None),
         ground_fall_episodes=sum(r['ground_falls'] > 0 for r in results) / n,
         event_totals=total_events(results),
+        plan_stats=total_plan_stats(results),
     )
 
 
 def build_agent_config(args):
     """Build agent kwargs from CLI args, including only params relevant to the kind."""
     config = {}
-    if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd'):
+    if is_goal_kind(args.kind):
         config['candidates'] = args.candidates
         config['tau'] = args.tau
-    if args.kind in ('cem', 'cem-fwd'):
-        config['cem_elite'] = args.cem_elite
-        config['cem_iters'] = args.cem_iters
-        config['resample_noise'] = args.resample_noise
-    if args.kind in ('dps', 'dps-fwd'):
+    base, reach = parse_kind(args.kind)
+    if reach:
+        config['tau_reach'] = args.tau_reach
+    if base in ('dps', 'dps-fwd'):
         config['guide_alpha'] = args.guide_alpha
         config['guide_start'] = args.guide_start
-    if args.kind in ('nopt', 'nopt-fwd'):
+    if base in ('nopt', 'nopt-fwd'):
         config['opt_steps'] = args.opt_steps
         config['opt_lr'] = args.opt_lr
         config['opt_lam'] = args.opt_lam
@@ -350,6 +425,15 @@ def save_outputs(out_dir, per_seed_results, target, kind, agent_config, seeds, t
             text += line(ss, summ)
     if len(sample_seeds) > 1:
         text += sep + '\n' + line('all', overall)
+    ps = overall.get('plan_stats')
+    if ps:
+        sh = ps['step_share']
+        text += ('\nPlan modes (share of env steps): '
+                 + '  '.join(f'{m}={sh[m]:.3f}' for m in ps['steps'])
+                 + f"\n  pure policy, no subgoal reachable: after failure={sh['stuck_after_failure']:.3f} "
+                   f"({ps['stuck_segments_after_failure']} stretches)  no failure={sh['stuck_no_failure']:.3f} "
+                   f"({ps['stuck_segments_no_failure']} stretches)"
+                 + '\n  replans: ' + '  '.join(f'{m}={v}' for m, v in ps['plans'].items()) + '\n')
     text += ('\nmean_box ±SE / 95% CI: uncertainty of the mean (t-interval). Two runs differ only if their\n'
              'difference is resolved: python -m assignment.training.planning.compare RUN_A RUN_B\n'
              'Event columns: cumulative signals.events() counts over all episodes of that row.\n')
@@ -374,15 +458,16 @@ def main():
     p.add_argument('--world-model', type=Path, default=DEFAULT_WORLD_MODEL)
     p.add_argument('--goals', type=Path, default=DEFAULT_GOALS)
 
-    p.add_argument('--kind', choices=('df', 'goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd'), default='goal')
-    p.add_argument('--candidates', type=int, default=16, help='Candidate chunks per replanning step (goal/cem kind)')
+    p.add_argument('--kind', choices=KINDS, default='goal',
+                   help='Planner; a -rA/-rB suffix adds reachability gating (A: skip forward; B: fall back one subgoal first)')
+    p.add_argument('--candidates', type=int, default=16, help='Candidate chunks per replanning step (goal kinds)')
     p.add_argument('--execute', type=int, default=1, help='Blocks to execute per replanning step')
     p.add_argument('--generate', type=int, default=None, help='Blocks to generate per candidate (default: policy horizon)')
     p.add_argument('--n-steps', type=int, default=10, help='Diffusion sampling steps')
-    p.add_argument('--tau', type=float, default=0.25, help='Goal advancement threshold (goal/cem kind)')
-    p.add_argument('--cem-elite', type=int, default=6, help='Particles to keep per resampling step (cem kind)')
-    p.add_argument('--cem-iters', type=int, default=2, help='Intermediate resampling points during ODE (cem kind)')
-    p.add_argument('--resample-noise', type=float, default=0.15, help='Diversity noise scale after resampling (cem kind)')
+    p.add_argument('--tau', type=float, default=0.25, help='Goal advancement threshold (goal kinds)')
+    p.add_argument('--tau-reach', type=float, default=0.15,
+                   help='Reachability threshold (-rA/-rB kinds): g_j is reachable if some unguided prior rollout '
+                        'gets within tau_reach * ||g_j - g_{j-1}||^2 of it')
     p.add_argument('--guide-alpha', type=float, default=0.1, help='DPS guidance strength (dps kind)')
     p.add_argument('--guide-start', type=float, default=0.5, help='DPS: only guide when t <= this (dps kind)')
     p.add_argument('--opt-steps', type=int, default=5, help='Noise-opt: Adam iterations (nopt kind)')
@@ -404,7 +489,7 @@ def main():
                    help="Also enable torch.use_deterministic_algorithms (slower; not needed for reproducibility)")
 
     args = p.parse_args()
-    if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') and not args.goals.exists():
+    if is_goal_kind(args.kind) and not args.goals.exists():
         p.error(f'--goals path does not exist: {args.goals}')
 
     out_dir = PROJECT_ROOT / 'planning_eval' / args.run_name
@@ -437,7 +522,7 @@ def main():
     task = dict(target_count=args.target_count, horizon=args.horizon, terminate_on_ground=False)
     agent_config = build_agent_config(args)
     wm = str(args.world_model) if args.world_model else None
-    goals_path = str(args.goals) if args.kind in ('goal', 'cem', 'goal-fwd', 'cem-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd') else None
+    goals_path = str(args.goals) if is_goal_kind(args.kind) else None
 
     if args.strict_det:  # inherited by the spawned workers
         os.environ['EVAL_STRICT_DET'] = '1'
