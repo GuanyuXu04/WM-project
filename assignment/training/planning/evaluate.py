@@ -37,7 +37,7 @@ KINDS = ('df',) + BASE_GOAL_KINDS + tuple(f'{b}-recover' for b in RECOVER_BASES)
 DEFAULT_PROBES = (PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt',
                   PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt')
 DEFAULT_GOAL_LABELS = PROJECT_ROOT / 'checkpoints/stack-baseline/goal-labels-every80.npz'
-SWITCH_TYPES = ('advance', 'catch_up', 'released', 'policy_on')
+SWITCH_TYPES = ('advance', 'skip', 'catch_up', 'released', 'policy_on')
 
 
 def parse_kind(kind):

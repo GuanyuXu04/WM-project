@@ -132,7 +132,8 @@ class GoalPlanningAgent(LatentPolicyAgent):
     empty-hand frame). Each step, with H, C the current hand state (probes on z_k, or
     step(frame, truth=(h, c)) for the oracle), each debounced (changes only after 2 consecutive
     agreeing frames):
-      1. tau advance: m += 1 while ||z - g_m||^2 < tau * ||g_m - g_{m-1}||^2.
+      1. tau advance: m += 1 while ||z - g_m||^2 < tau * ||g_m - g_{m-1}||^2, or while z is already
+         inside g_{m+1}'s tau ball (sparse subgoals: z can pass g_m without entering its ball).
       2. H just became 1 and h_req[m] == 0 (box picked up while the index is still at the
          approach/grasp frames): m <- next subgoal with h_req == 1.
       3. While g_m is in a box's segment (type != free), remember whether the hand has touched a box
@@ -236,11 +237,16 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.C = C = self._debounce('C', raw_c, self.C)
         rising = H and prev_h is not None and not prev_h
         last = len(self.goals)-1
-        # 1. tau advance
+        # 1. tau advance, also when z went past g_m straight into g_{m+1}'s tau ball
+        ratio = lambda j: float((z-self.goals[j]).square().sum()/self.gap[j])
         while not self.exhausted:
             m = self.index
-            r = float((z-self.goals[m]).square().sum()/self.gap[m])
+            r = ratio(m)
             if not r < self.tau:
+                if m < last and ratio(m+1) < self.tau:
+                    self._event('skip', m, m+1, ratio=round(r, 4), ratio_next=round(ratio(m+1), 4))
+                    self.index += 1
+                    continue
                 break
             if m == last:
                 self.exhausted = True
