@@ -37,7 +37,7 @@ KINDS = ('df',) + BASE_GOAL_KINDS + tuple(f'{b}-recover' for b in RECOVER_BASES)
 DEFAULT_PROBES = (PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt',
                   PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt')
 DEFAULT_GOAL_LABELS = PROJECT_ROOT / 'checkpoints/stack-baseline/goal-labels-every80.npz'
-SWITCH_TYPES = ('advance', 'advance_blocked', 'catch_up', 'segment_end_lost', 'segment_end_released', 'policy_on')
+SWITCH_TYPES = ('advance', 'catch_up', 'released', 'policy_on')
 
 
 def parse_kind(kind):
@@ -148,9 +148,8 @@ def scene_goal_frames(path, seed):
 # Video annotation of the active-subgoal panel.
 FLASH = 4  # frames a recovery event stays highlighted
 EVENT_STYLE = (  # (event, border colour, label), highest priority first
-    ('segment_end', (220, 40, 40), None),   # label set from the reason (LOST / RELEASED)
     ('catch_up', (40, 110, 230), 'CATCH-UP'),
-    ('advance_blocked', (240, 210, 30), 'BLOCKED'),
+    ('released', (220, 40, 40), 'RELEASED'),
 )
 
 
@@ -169,9 +168,6 @@ def goal_panel(agent, goal_frames):
             for ev, col, lab in EVENT_STYLE:
                 k = agent.last_event.get(ev)
                 if k is not None and agent.calls - 1 - k < FLASH:
-                    if ev == 'segment_end':
-                        last = next(e for e in reversed(agent.goal_events) if e['type'] == 'segment_end')
-                        lab = 'LOST' if last['reason'] == 'lost' else 'RELEASED'
                     color, label = col, f'{label} {lab}'
                     break
     if color:
@@ -335,15 +331,16 @@ def run_episode(job):
                                       for e in agent.goal_events],
                          # [step, m, real_m, r_prev, r_m, r_next, r1_m, tstar_m], see agent._log_reach
                          reach_trace=agent.reach_trace)
-        sw = Counter(e['type'] + (f"_{e['reason']}" if e['type'] == 'segment_end' else '')
+        sw = Counter(e['type']
                      for e in agent.goal_events)
         goal_info['plan_stats']['switches'] = {t: int(sw[t]) for t in SWITCH_TYPES}
         if getattr(agent, 'recover', False):
             goal_info.update(
                 goal_types=agent.types,
-                goal_segments=[{k: v for k, v in sg.items()} for sg in agent.segs],
+                goal_h_req=[int(x) for x in agent.h_req],
                 goal_label_probs=agent.goal_label_probs,
-                # [step, m, type of g_m, H, C, p_hold, p_contact] per agent frame (after the update)
+                # [step, m, type of g_m, H, C, p_hold, p_contact, ratio_m, ratio_m+1] per agent frame
+                # (after the update; ratio_j = ||z - g_j||^2 / gap_j, the tau test is ratio < tau)
                 recover_trace=agent.recover_trace)
     return dict(scene_seed=seed, sample_seed=sample_seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
                 final_count=int(info.get('count', 0)), first_placement_step=first_placement,

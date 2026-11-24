@@ -74,7 +74,8 @@ class LatentPolicyAgent:
 
 # Plan modes recorded in GoalPlanningAgent.trace (one entry per replanning step).
 #   guided    : plan towards the active subgoal g_m
-#   exhausted : (-recover only) no subgoal left to chase -> pure policy for the rest of the episode
+#   exhausted : (-recover only) no subgoal left (last one reached, or the last box's segment was
+#               left) -> pure policy for the rest of the episode
 MODES = ('guided', 'exhausted')
 POLICY_MODES = ('exhausted',)
 
@@ -83,43 +84,27 @@ FREE, GRASP, CARRY, PLACE = 'free', 'grasp', 'carry', 'place'
 
 
 def frame_types(hold, contact):
-    """Type of each subgoal: carry if held (h=1); place if in contact and the previous one was held;
-    grasp if in contact otherwise; free if no contact."""
+    """Type of each subgoal from its hand-state labels:
+      carry  h=1, c=1
+      place  h=0, c=1, previous subgoal h=1
+      grasp  h=0, c=1, previous subgoal h=0
+      free   c=0 (h=1, c=0 is not expected and also counts as free)"""
     types = []
     for j, (h, c) in enumerate(zip(hold, contact)):
-        if h:
-            types.append(CARRY)
-        elif c and j and hold[j-1]:
-            types.append(PLACE)
-        elif c:
-            types.append(GRASP)
-        else:
+        if not c:
             types.append(FREE)
+        elif h:
+            types.append(CARRY)
+        elif j and hold[j-1]:
+            types.append(PLACE)
+        else:
+            types.append(GRASP)
     return types
 
 
-def segments(types):
-    """Split subgoals into per-box segments. Returns (segs, seg_of): segs is a list of dicts
-    {start, end, first_carry, approach} and seg_of[j] the segment of subgoal j (-1 for free frames).
-    A segment starts at a grasp/carry frame that follows a free/place frame (or the first frame) and
-    runs over its grasp, carry and place frames; approach is the free frame right before it (the hand
-    moving towards that box), or its first frame if there is none."""
-    segs, seg_of = [], [-1]*len(types)
-    for j, t in enumerate(types):
-        if t == FREE:
-            continue
-        new = t in (GRASP, CARRY) and (j == 0 or types[j-1] in (FREE, PLACE))
-        if new or not segs:
-            if t == PLACE and not segs:   # a lone place frame at the start: treat as free
-                continue
-            approach = j-1 if j > 0 and types[j-1] == FREE else j
-            segs.append(dict(start=j, end=j, first_carry=None, approach=approach))
-        s = segs[-1]
-        s['end'] = j
-        if t == CARRY and s['first_carry'] is None:
-            s['first_carry'] = j
-        seg_of[j] = len(segs)-1
-    return segs, seg_of
+def required_hold(types):
+    """h_req of each subgoal: whether it can only be reached with a box in hand (carry, place)."""
+    return [t in (CARRY, PLACE) for t in types]
 
 
 class GoalPlanningAgent(LatentPolicyAgent):
@@ -140,23 +125,23 @@ class GoalPlanningAgent(LatentPolicyAgent):
 
     Failure recovery (recover=True). Every subgoal gets hand-state labels h_j (box lifted and held)
     and c_j (hand pressing a box), from probes on its latent (recover_labels='probe') or given
-    ground truth (reset(..., goal_labels=(h, c)), 'oracle'), and a type free/grasp/carry/place
-    (frame_types); consecutive grasp/carry/place frames form one segment per box (segments). Each
-    step, with H, C the current hand state (probes on z_k, or step(frame, truth=(h, c)) for the
-    oracle), each debounced (changes only after 2 consecutive agreeing frames):
-      if H and type[m] in (grasp, carry): segment(m).had_hold = True
-      if type[m] in (free, grasp) and H just became 1 (a box was lifted; a box still carried from
-                                                the previous segment does not count):
-                                                catch up: m <- first carry frame of the first
-                                                not-abandoned segment from here on
-      elif type[m] == carry and had_hold and not H and not C:
-                                                box gone (dropped, or placed while the index lags):
-                                                abandon the segment, m <- approach frame of the next
-                                                not-abandoned segment (logged as reason 'lost')
-      elif type[m] == place and not C:          released (placed or dropped): same jump
-      then the tau advance, except that it may not enter a carry frame while not H.
-    When no segment is left to jump to, the agent runs the pure policy (the abandoned boxes are
-    left to the policy).
+    ground truth (reset(..., goal_labels=(h, c)), 'oracle'), a type free/grasp/carry/place
+    (frame_types) and h_req_j = type_j in (carry, place): whether g_j needs a box in hand.
+    A box's segment is its grasp/carry/place frames; it ends at the last frame of its held stretch,
+    and next_free(m) is the first subgoal after that stretch with h_req == 0 (usually the next
+    empty-hand frame). Each step, with H, C the current hand state (probes on z_k, or
+    step(frame, truth=(h, c)) for the oracle), each debounced (changes only after 2 consecutive
+    agreeing frames):
+      1. tau advance: m += 1 while ||z - g_m||^2 < tau * ||g_m - g_{m-1}||^2.
+      2. H just became 1 and h_req[m] == 0 (box picked up while the index is still at the
+         approach/grasp frames): m <- next subgoal with h_req == 1.
+      3. While g_m is in a box's segment (type != free), remember whether the hand has touched a box
+         (H or C). Once it has, and the hand is then empty and out of contact (not H and not C), the
+         box was let go -- put down, slipped while carried, or not held on the grasp. These cannot
+         be told apart and need not be: once the hand has touched the box it may have moved, so
+         the rest of this box's segment is stale either way. m <- next_free(m).
+    Before the hand touches anything, the planner chases g_m as usual (also a carry frame: planning
+    towards it includes grasping). When no subgoal is left the agent runs the pure policy.
     """
 
     guided = False  # True when _propose steers samples towards the goal (DPS, noise-opt)
@@ -215,11 +200,10 @@ class GoalPlanningAgent(LatentPolicyAgent):
             raise ValueError(f'{len(h)} goal labels for {len(self.goals)} subgoals')
         self.goal_hold, self.goal_contact = h, c
         self.types = frame_types(h, c)
-        segs, self.seg_of = segments(self.types)
-        self.segs = [dict(s, had_hold=False, abandoned=False) for s in segs]
+        self.h_req = required_hold(self.types)
         self.H = self.C = None
         self._raw = {'H': [], 'C': []}
-        self._blocked = False
+        self.touched = False  # hand touched a box while g_m is in that box's segment
 
     def _debounce(self, key, raw, current):
         hist = self._raw[key] = (self._raw[key]+[bool(raw)])[-2:]
@@ -233,22 +217,12 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.goal_events.append({'step': self.calls*STRIDE, 'type': kind, 'from': frm, 'to': to, **extra})
         self.last_event[kind] = self.calls
 
-    def _segment_from(self, j):
-        """Index of the segment of subgoal j, or for a free frame the first segment after it."""
-        if self.seg_of[j] >= 0:
-            return self.seg_of[j]
-        return next((k for k, s in enumerate(self.segs) if s['start'] > j), len(self.segs))
-
-    def _jump_next(self, s, reason):
-        """Leave segment s: go to the approach frame of the next not-abandoned segment, or pure policy."""
-        frm = self.index
-        nxt = next((k for k in range(s+1, len(self.segs)) if not self.segs[k]['abandoned']), None)
-        if nxt is None:
-            self.exhausted = True
-            self._event('segment_end', frm, frm, reason=reason, segment=s, next=None)
-        else:
-            self.index = max(self.index, self.segs[nxt]['approach'])
-            self._event('segment_end', frm, self.index, reason=reason, segment=s, next=nxt)
+    def _next_free(self, m):
+        """First subgoal after the held stretch at/after m with h_req == 0, or None."""
+        k = next((j for j in range(m, len(self.goals)) if self.h_req[j]), None)
+        if k is None:
+            return None
+        return next((j for j in range(k+1, len(self.goals)) if not self.h_req[j]), None)
 
     def _recover_update(self, z, truth):
         if truth is not None:
@@ -257,51 +231,48 @@ class GoalPlanningAgent(LatentPolicyAgent):
         else:
             ph, pc, rh, rc = self._probe(z[None])
             p_h, p_c, raw_h, raw_c = float(ph[0]), float(pc[0]), bool(rh[0]), bool(rc[0])
-        prev_h = bool(self.H)
+        prev_h = self.H
         self.H = H = self._debounce('H', raw_h, self.H)
         self.C = C = self._debounce('C', raw_c, self.C)
-        picked = H and not prev_h  # a box was just lifted (rising edge, not a box still carried)
+        rising = H and prev_h is not None and not prev_h
+        last = len(self.goals)-1
+        # 1. tau advance
+        while not self.exhausted:
+            m = self.index
+            r = float((z-self.goals[m]).square().sum()/self.gap[m])
+            if not r < self.tau:
+                break
+            if m == last:
+                self.exhausted = True
+                break
+            self._advances.append((m, round(r, 4)))
+            self.index += 1
+        # 2. box picked up while the index is still before the lift: catch up
+        if not self.exhausted and rising and not self.h_req[self.index]:
+            m = self.index
+            k = next((j for j in range(m+1, last+1) if self.h_req[j]), None)
+            if k is not None:
+                self.index = k
+                self._event('catch_up', m, k)
+        # 3. box let go after the hand touched it: leave this box's segment
         if not self.exhausted:
             m = self.index
-            t, s = self.types[m], self.seg_of[m]
-            if H and t in (GRASP, CARRY):
-                self.segs[s]['had_hold'] = True
-            if t in (FREE, GRASP):
-                if picked:  # just lifted a box while the subgoal is still before the lift: catch up
-                    k0 = self._segment_from(m)
-                    k = next((k for k in range(k0, len(self.segs))
-                              if not self.segs[k]['abandoned'] and self.segs[k]['first_carry'] is not None), None)
-                    if k is not None and self.segs[k]['first_carry'] > m:
-                        self.index = self.segs[k]['first_carry']
-                        self.segs[k]['had_hold'] = True
-                        self._event('catch_up', m, self.index, segment=k)
-            elif t == CARRY:
-                if self.segs[s]['had_hold'] and not H and not C:
-                    self.segs[s]['abandoned'] = True
-                    self._jump_next(s, 'lost')
-            elif t == PLACE and not C:
-                self._jump_next(s, 'released')
-        if not self.exhausted:
-            # tau advance, but never into a carry frame without a box in hand
-            blocked = False
-            while self.index < len(self.goals)-1:
-                d = (z-self.goals[self.index]).square().sum()
-                if not d < self.tau*self.gap[self.index]:
-                    break
-                if self.types[self.index+1] == CARRY and not H:
-                    blocked = True
-                    if not self._blocked:
-                        self._event('advance_blocked', self.index, self.index+1,
-                                    ratio=round(float(d/self.gap[self.index]), 4))
-                    break
-                self._advances.append((self.index, round(float(d/self.gap[self.index]), 4)))
-                self.index += 1
-            self._blocked = blocked
-            if self.index == len(self.goals)-1 and \
-                    (z-self.goals[self.index]).square().sum() < self.tau*self.gap[self.index]:
-                self.exhausted = True
-        self.recover_trace.append([self.calls*STRIDE, self.index, self.types[self.index], int(H), int(C),
-                                   round(p_h, 3), round(p_c, 3)])
+            if self.types[m] == FREE:
+                self.touched = False
+            elif H or C:
+                self.touched = True
+            elif self.touched:
+                e = self._next_free(m)
+                self._event('released', m, m if e is None else e, next=e)
+                self.touched = False
+                if e is None:
+                    self.exhausted = True
+                else:
+                    self.index = e
+        m = self.index
+        r = [round(float((z-self.goals[j]).square().sum()/self.gap[j]), 3) if j <= last else None for j in (m, m+1)]
+        self.recover_trace.append([self.calls*STRIDE, m, self.types[m], int(H), int(C),
+                                   round(p_h, 3), round(p_c, 3), *r])
 
     # ---- goal index ---------------------------------------------------------------------------
 
@@ -383,7 +354,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
 
     def _plan(self):
         """Choose one chunk (generate, action_dim) of normalised actions; returns (chunk, mode)."""
-        if self.recover and self.exhausted:  # nothing left to chase: pure policy
+        if self.recover and self.exhausted:  # no subgoal left: pure policy
             self.last_distance = None
             return self._sample_prior(1)[0], 'exhausted'
         n = self.candidates
@@ -399,8 +370,8 @@ class GoalPlanningAgent(LatentPolicyAgent):
     def _record_switches(self, mode):
         """Log this step's real-state advances, and a policy_on event when pure policy starts.
           advance    real state passed the tau test: g_from -> g_to (ratio = ||z-g_from||^2/gap)
-          policy_on  pure policy starts (-recover: no segment left)
-        The -recover planners also log catch_up / segment_end / advance_blocked (_recover_update)."""
+          policy_on  pure policy starts (-recover: no subgoal left)
+        The -recover planners also log catch_up / released (_recover_update)."""
         step = self.calls*STRIDE
         for frm, r in self._advances:
             self.goal_events.append({'step': step, 'type': 'advance', 'from': frm, 'to': frm+1, 'ratio': r})
