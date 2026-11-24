@@ -132,8 +132,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
     empty-hand frame). Each step, with H, C the current hand state (probes on z_k, or
     step(frame, truth=(h, c)) for the oracle), each debounced (changes only after 2 consecutive
     agreeing frames):
-      1. tau advance: m += 1 while ||z - g_m||^2 < tau * ||g_m - g_{m-1}||^2, or while z is already
-         inside g_{m+1}'s tau ball (sparse subgoals: z can pass g_m without entering its ball).
+      1. tau advance: m += 1 while ||z - g_m||^2 < tau * ||g_m - g_{m-1}||^2.
       2. H just became 1 and h_req[m] == 0 (box picked up while the index is still at the
          approach/grasp frames): m <- next subgoal with h_req == 1.
       3. While g_m is in a box's segment (type != free), remember whether the hand has touched a box
@@ -237,16 +236,11 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.C = C = self._debounce('C', raw_c, self.C)
         rising = H and prev_h is not None and not prev_h
         last = len(self.goals)-1
-        # 1. tau advance, also when z went past g_m straight into g_{m+1}'s tau ball
-        ratio = lambda j: float((z-self.goals[j]).square().sum()/self.gap[j])
+        # 1. tau advance
         while not self.exhausted:
             m = self.index
-            r = ratio(m)
+            r = float((z-self.goals[m]).square().sum()/self.gap[m])
             if not r < self.tau:
-                if m < last and ratio(m+1) < self.tau:
-                    self._event('skip', m, m+1, ratio=round(r, 4), ratio_next=round(ratio(m+1), 4))
-                    self.index += 1
-                    continue
                 break
             if m == last:
                 self.exhausted = True
@@ -363,15 +357,18 @@ class GoalPlanningAgent(LatentPolicyAgent):
         if self.recover and self.exhausted:  # no subgoal left: pure policy
             self.last_distance = None
             return self._sample_prior(1)[0], 'exhausted'
-        n = self.candidates
-        blocks, pred = self._propose(n)
+        blocks, pred = self._propose(self.candidates)
+        return self._choose(blocks, pred), 'guided'
+
+    def _choose(self, blocks, pred):
+        """Best of the candidate chunks (n, generate, action_dim) given their rollouts (or None)."""
         if not self.guided and pred is not None:  # candidates are unguided prior samples
             self._log_reach(pred)
         best = 0
         if len(blocks) > 1:
             self.last_distance = self._score_pred(pred)
             best = int(self.last_distance.argmin())
-        return blocks[best], 'guided'
+        return blocks[best]
 
     def _record_switches(self, mode):
         """Log this step's real-state advances, and a policy_on event when pure policy starts.
@@ -389,10 +386,32 @@ class GoalPlanningAgent(LatentPolicyAgent):
     @torch.no_grad()
     def step(self, frame, truth=None):
         """truth: (holding, contact) ground truth of the current hand state, used instead of the
-        probes when recover_labels='oracle'."""
+        probes when recover_labels='oracle'.
+
+        Three phases, also driven separately by the batched evaluator (vec.py), which encodes many
+        agents' frames and plans their chunks in shared batches:
+          observe(z, truth) -> whether a new chunk is needed; _plan() -> (chunk, mode); act(chunk, mode)."""
         if self.goals is None:
             raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
-        z = self._encode(frame[None])[0]
+        if self.observe(self._encode(frame[None])[0], truth):
+            return self.act(*self._plan())
+        return self.act(None, None)
+
+    def clone(self):
+        """A new agent sharing this one's (frozen) networks, with its own episode state and RNG.
+        Call reset() on it before use."""
+        import copy
+        other = copy.copy(self)
+        other.generator = torch.Generator(self.device)
+        other.history, other.queue = [], []
+        return other
+
+    @torch.no_grad()
+    def observe(self, z, truth=None):
+        """Update the episode state with the latent z of the current frame. Returns True when the
+        action queue is empty, i.e. a chunk must be planned before act()."""
+        if self.goals is None:
+            raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
         ctx = self.encoder.cfg.context
         self.frames = (self.frames+[z])[-ctx:]
         self.history = (self.history+[(z-self.z_mean)/self.z_std])[-self.policy.cfg.context:]
@@ -404,9 +423,12 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self._recover_update(z, truth if self.recover_labels == 'oracle' else None)
         else:
             self.goal_index(z)
-        mode = None
-        if not self.queue:
-            chunk, mode = self._plan()
+        return not self.queue
+
+    @torch.no_grad()
+    def act(self, chunk, mode):
+        """Queue a newly planned chunk (None when observe() returned False) and return the next block."""
+        if chunk is not None:
             # (env step at planning time, active subgoal index, mode, unused)
             self.trace.append((self.calls*STRIDE, self.index, mode, None))
             raw = np.clip(chunk[:self.execute].detach().cpu().numpy()*self.a_std+self.a_mean, -1, 1)

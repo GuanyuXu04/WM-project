@@ -236,118 +236,320 @@ def save_latents(path, lat, found, kind, seed, sample_seed, goals):
         scene_seed=seed, sample_seed=sample_seed, kind=kind)
 
 
-def run_episode(job):
-    kind, checkpoint, world_model, config, seed, task_kwargs, resolution, video, goals, sample_seed, latents = job
-    from assignment.training.data.cache import STRIDE
-    from assignment.training.data.signals import events, row_hand_parts, row_lifted
-    from assignment.training.data.task import StackTaskEnv, TaskConfig
-    from cube_pick.env import DT
-    import hashlib
+def seed_globals(episode_seed):
+    """Seed ALL global RNGs so any library code that touches them is deterministic."""
     import random as _random
-    import torch
-    import mujoco
-
-    episode_seed = seed + 1_000_000 * sample_seed
-    # Seed ALL global RNGs so any library code that touches them is deterministic
     np.random.seed(int(episode_seed) % (2**32))
     _random.seed(int(episode_seed))
+    import sys
+    torch = sys.modules.get('torch')  # env-only worker processes never load torch
+    if torch is None:
+        return
     torch.manual_seed(int(episode_seed))
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(int(episode_seed))
 
-    agent = make_agent(kind, checkpoint, world_model, config)
-    goal_frames = None
-    if is_goal_kind(kind):
-        goal_frames, init_frame = scene_goal_frames(goals, seed)
-        oracle = parse_kind(kind)[1] and config.get('recover_labels') == 'oracle'
-        agent.reset(goal_frames, init_frame, episode_seed,
-                    **({'goal_labels': scene_goal_labels(config['goal_labels'], seed)} if oracle else {}))
-    else:
+
+class EpisodeEnv:
+    """Environment side of one evaluation episode: physics, rendering and all privileged bookkeeping.
+
+    Drive it with observe() -> (frame, truth) at every block boundary and act(block) -> done, which
+    runs the block's STRIDE control steps; result() then closes the env and returns the env-side
+    fields of the episode record. Holds no agent, so it can live in a separate (CPU) process."""
+
+    def __init__(self, seed, task_kwargs, resolution):
+        from assignment.training.data.task import StackTaskEnv, TaskConfig
+        import hashlib
+        import mujoco
+        self.seed = seed
+        self.task = TaskConfig(**task_kwargs)
+        self.env = StackTaskEnv(self.task, seed)
+        self.env.reset(('init', seed))
+        self.env.env.resolution = resolution
+        # Running digest of (physics state, frame, action) at every replanning step (diagnostic: two
+        # episodes followed the same trajectory iff their traces match).
+        self.trace = hashlib.md5()
+        self.state_buf = np.empty(mujoco.mj_stateSize(self.env.env.model, mujoco.mjtState.mjSTATE_INTEGRATION))
+        self.max_placed, self.first_placement, self.ground, self.info, self.success = 0, None, 0, {}, False
+        self.touched = self.lifted = 0
+        self.stage_steps = []
+        # Full privileged object trajectory for the offline event labeler (env.history keeps only 31 rows).
+        self.obj_rows = [{k: v for k, v in self.env.env.history[-1].items() if k.startswith('object_')}]
+        self.step_i, self.done, self.frame = 0, False, None
+        self.start = time.time()
+
+    def observe(self):
+        """Render the current frame; also returns the ground-truth hand state (holding, contact)."""
+        import mujoco
+        self.frame = np.concatenate(list(self.env.env.render()), axis=1)
+        mujoco.mj_getState(self.env.env.model, self.env.env.data, self.state_buf, mujoco.mjtState.mjSTATE_INTEGRATION)
+        return self.frame, hand_state(self.env.env.history[-1], self.env.members)
+
+    def act(self, block):
+        """Run one block (STRIDE control steps, fewer at the horizon or on termination). Returns done."""
+        from assignment.training.data.cache import STRIDE
+        from assignment.training.data.signals import row_hand_parts, row_lifted
+        self.trace.update(self.state_buf.tobytes())
+        self.trace.update(self.frame.tobytes())
+        self.trace.update(np.ascontiguousarray(block).tobytes())
+        env = self.env
+        for k in range(STRIDE):
+            step = self.step_i
+            _, _, terminated, truncated, self.info = env.step(block[k])
+            info = self.info
+            while len(self.stage_steps) < info['placed']:
+                self.stage_steps.append(step + 1)
+            self.ground += info['ground']
+            row = env.env.history[-1]
+            self.obj_rows.append({k2: v for k2, v in row.items() if k2.startswith('object_')})
+            self.touched += bool((row_hand_parts(row)[0] >= 2).any())
+            self.lifted += bool((row_lifted(row) & ~env.members).any())
+            if info['placed'] > self.max_placed and self.first_placement is None:
+                self.first_placement = step + 1
+            self.max_placed = max(self.max_placed, info['placed'])
+            self.step_i += 1
+            if terminated or truncated:
+                self.success = bool(info['success'])
+                self.done = True
+                break
+            if self.step_i >= self.task.horizon:
+                self.done = True
+                break
+        return self.done
+
+    def result(self):
+        """Close the env; returns (env-side episode fields, signals.events list)."""
+        from assignment.training.data.signals import events
+        truth = {k: np.stack([r[k] for r in self.obj_rows]) for k in self.obj_rows[0]}
+        found = events(truth, self.env.goal, self.env.half)
+        self.env.close()
+        info = self.info
+        return dict(scene_seed=self.seed, success=self.success, steps=self.step_i, max_placed=int(self.max_placed),
+                    final_count=int(info.get('count', 0)), first_placement_step=self.first_placement,
+                    ground_falls=int(self.ground), grasp_steps=int(self.touched), lifted_steps=int(self.lifted),
+                    stage_steps=self.stage_steps, event_counts=event_counts(found),
+                    events=[dict(step=int(e['step']), event=e['event'], object=int(e['object'])) for e in found],
+                    trace=self.trace.hexdigest()), found
+
+
+def agent_info(agent, kind, n_goals, found, total_steps):
+    """Agent-side fields of the episode record (goal kinds only)."""
+    from cube_pick.env import DT
+    from assignment.training.data.cache import STRIDE
+    if not is_goal_kind(kind):
+        return {}
+    goal_info = dict(goal_index=agent.index, goals=n_goals,
+                     plan_trace=[list(t) for t in agent.trace],
+                     plan_stats=plan_stats(agent.trace, found, total_steps),
+                     goal_events=[{'step': e['step'], 'video_frame': e['step'] // STRIDE,
+                                   'video_time': round(e['step'] * DT, 1),
+                                   **{k: v for k, v in e.items() if k != 'step'}}
+                                  for e in agent.goal_events],
+                     # [step, m, real_m, r_prev, r_m, r_next, r1_m, tstar_m], see agent._log_reach
+                     reach_trace=agent.reach_trace)
+    sw = Counter(e['type'] for e in agent.goal_events)
+    goal_info['plan_stats']['switches'] = {t: int(sw[t]) for t in SWITCH_TYPES}
+    if getattr(agent, 'recover', False):
+        goal_info.update(
+            goal_types=agent.types,
+            goal_h_req=[int(x) for x in agent.h_req],
+            goal_label_probs=agent.goal_label_probs,
+            # [step, m, type of g_m, H, C, p_hold, p_contact, ratio_m, ratio_m+1] per agent frame
+            # (after the update; ratio_j = ||z - g_j||^2 / gap_j, the tau test is ratio < tau)
+            recover_trace=agent.recover_trace)
+    return goal_info
+
+
+def episode_record(env_fields, goal_info, sample_seed, agent_s, seconds):
+    """Assemble one report.json episode entry (same key order as always)."""
+    r = dict(scene_seed=env_fields['scene_seed'], sample_seed=sample_seed, success=env_fields['success'],
+             steps=env_fields['steps'], max_placed=env_fields['max_placed'], **goal_info)
+    r.update({k: v for k, v in env_fields.items() if k not in r})
+    r.update(agent_s=round(agent_s, 1), seconds=round(seconds, 1))
+    return r
+
+
+def reset_agent(agent, kind, config, goals, seed, episode_seed):
+    """Start an episode; returns the scene's subgoal frames (None for non-goal kinds)."""
+    if not is_goal_kind(kind):
         agent.reset(episode_seed)
-    task = TaskConfig(**task_kwargs)
-    env = StackTaskEnv(task, seed)
-    env.reset(('init', seed))
-    env.env.resolution = resolution
-    # Running digest of (physics state, frame, action) at every replanning step (diagnostic: two
-    # episodes followed the same trajectory iff their traces match).
-    trace = hashlib.md5()
-    state_buf = np.empty(mujoco.mj_stateSize(env.env.model, mujoco.mjtState.mjSTATE_INTEGRATION))
-    max_placed, first_placement, ground, info, success = 0, None, 0, {}, False
-    touched = lifted = 0
-    stage_steps = []
-    # Full privileged object trajectory for the offline event labeler (env.history keeps only 31 rows).
-    obj_rows = [{k: v for k, v in env.env.history[-1].items() if k.startswith('object_')}]
-    frames, start, agent_s = [], time.time(), 0.
+        return None
+    goal_frames, init_frame = scene_goal_frames(goals, seed)
+    oracle = parse_kind(kind)[1] and config.get('recover_labels') == 'oracle'
+    agent.reset(goal_frames, init_frame, episode_seed,
+                **({'goal_labels': scene_goal_labels(config['goal_labels'], seed)} if oracle else {}))
+    return goal_frames
+
+
+def uses_oracle(kind, config):
+    return is_goal_kind(kind) and parse_kind(kind)[1] and config.get('recover_labels') == 'oracle'
+
+
+def write_episode_video(video, frames):
+    from assignment.training.data.cache import STRIDE
+    from assignment.training.data.recording import write_video
+    Path(video).parent.mkdir(parents=True, exist_ok=True)
+    write_video(Path(video), [f[None] for f in frames], STRIDE)
+
+
+def run_episode(job):
+    """One full episode in this process (the 'proc' engine: one episode per worker process)."""
+    kind, checkpoint, world_model, config, seed, task_kwargs, resolution, video, goals, sample_seed, latents = job
+    episode_seed = seed + 1_000_000 * sample_seed
+    seed_globals(episode_seed)
+    agent = make_agent(kind, checkpoint, world_model, config)
+    goal_frames = reset_agent(agent, kind, config, goals, seed, episode_seed)
+    oracle = uses_oracle(kind, config)
+    ep = EpisodeEnv(seed, task_kwargs, resolution)
+    frames, agent_s = [], 0.
     lat = defaultdict(list)  # per-frame latents + privileged labels (--save-latents)
-    oracle = goal_frames is not None and parse_kind(kind)[1] and config.get('recover_labels') == 'oracle'
-    for step in range(task.horizon):
-        if step % STRIDE == 0:
-            frame = np.concatenate(list(env.env.render()), axis=1)
-            t0 = time.time()
-            block = agent.step(frame, truth=hand_state(env.env.history[-1], env.members)) if oracle \
-                else agent.step(frame)
-            agent_s += time.time() - t0
-            if latents:
-                log_frame(lat, step, agent.last_z, env.env.history[-1], env.members)
-            mujoco.mj_getState(env.env.model, env.env.data, state_buf, mujoco.mjtState.mjSTATE_INTEGRATION)
-            trace.update(state_buf.tobytes())
-            trace.update(frame.tobytes())
-            trace.update(np.ascontiguousarray(block).tobytes())
-            if video:
-                frames.append(frame if goal_frames is None else
-                              np.concatenate([frame, goal_panel(agent, goal_frames)], axis=0))
-        _, _, terminated, truncated, info = env.step(block[step % STRIDE])
-        while len(stage_steps) < info['placed']:
-            stage_steps.append(step + 1)
-        ground += info['ground']
-        row = env.env.history[-1]
-        obj_rows.append({k: v for k, v in row.items() if k.startswith('object_')})
-        touched += bool((row_hand_parts(row)[0] >= 2).any())
-        lifted += bool((row_lifted(row) & ~env.members).any())
-        if info['placed'] > max_placed and first_placement is None:
-            first_placement = step + 1
-        max_placed = max(max_placed, info['placed'])
-        if terminated or truncated:
-            success = bool(info['success'])
+    while True:
+        frame, truth = ep.observe()
+        t0 = time.time()
+        block = agent.step(frame, truth=truth) if oracle else agent.step(frame)
+        agent_s += time.time() - t0
+        if latents:
+            log_frame(lat, ep.step_i, agent.last_z, ep.env.env.history[-1], ep.env.members)
+        if video:
+            frames.append(frame if goal_frames is None else
+                          np.concatenate([frame, goal_panel(agent, goal_frames)], axis=0))
+        if ep.act(block):
             break
-    truth = {k: np.stack([r[k] for r in obj_rows]) for k in obj_rows[0]}
-    found = events(truth, env.goal, env.half)
-    env.close()
+    env_fields, found = ep.result()
     if latents:
         save_latents(latents, lat, found, kind, seed, sample_seed,
                      agent.goals if goal_frames is not None else None)
     if video:
-        from assignment.training.data.recording import write_video
-        Path(video).parent.mkdir(parents=True, exist_ok=True)
-        write_video(Path(video), [f[None] for f in frames], STRIDE)
-    goal_info = {}
-    if is_goal_kind(kind):
-        goal_info = dict(goal_index=agent.index, goals=len(goal_frames),
-                         plan_trace=[list(t) for t in agent.trace],
-                         plan_stats=plan_stats(agent.trace, found, step + 1),
-                         goal_events=[{'step': e['step'], 'video_frame': e['step'] // STRIDE,
-                                       'video_time': round(e['step'] * DT, 1),
-                                       **{k: v for k, v in e.items() if k != 'step'}}
-                                      for e in agent.goal_events],
-                         # [step, m, real_m, r_prev, r_m, r_next, r1_m, tstar_m], see agent._log_reach
-                         reach_trace=agent.reach_trace)
-        sw = Counter(e['type']
-                     for e in agent.goal_events)
-        goal_info['plan_stats']['switches'] = {t: int(sw[t]) for t in SWITCH_TYPES}
-        if getattr(agent, 'recover', False):
-            goal_info.update(
-                goal_types=agent.types,
-                goal_h_req=[int(x) for x in agent.h_req],
-                goal_label_probs=agent.goal_label_probs,
-                # [step, m, type of g_m, H, C, p_hold, p_contact, ratio_m, ratio_m+1] per agent frame
-                # (after the update; ratio_j = ||z - g_j||^2 / gap_j, the tau test is ratio < tau)
-                recover_trace=agent.recover_trace)
-    return dict(scene_seed=seed, sample_seed=sample_seed, success=success, steps=step + 1, max_placed=int(max_placed), **goal_info,
-                final_count=int(info.get('count', 0)), first_placement_step=first_placement,
-                ground_falls=int(ground), grasp_steps=int(touched), lifted_steps=int(lifted),
-                stage_steps=stage_steps, event_counts=event_counts(found),
-                events=[dict(step=int(e['step']), event=e['event'], object=int(e['object'])) for e in found],
-                trace=trace.hexdigest(), agent_s=round(agent_s, 1), seconds=round(time.time() - start, 1))
+        write_episode_video(video, frames)
+    goal_info = agent_info(agent, kind, len(goal_frames) if goal_frames is not None else 0, found,
+                           env_fields['steps'])
+    return episode_record(env_fields, goal_info, sample_seed, agent_s, time.time() - ep.start)
+
+
+def _env_worker(conn, gpu, task_kwargs, resolution):
+    """vec engine: one CPU process running EpisodeEnv episodes on request (physics + EGL rendering)."""
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    _die_with_parent()
+    os.environ['MUJOCO_GL'] = 'egl'
+    os.environ['MUJOCO_EGL_DEVICE_ID'] = str(gpu)
+    ep = None
+    while True:
+        msg = conn.recv()
+        if msg[0] == 'reset':
+            _, seed, episode_seed = msg
+            seed_globals(episode_seed)
+            ep = EpisodeEnv(seed, task_kwargs, resolution)
+            conn.send(('obs',) + ep.observe())
+        elif msg[0] == 'act':
+            if ep.act(msg[1]):
+                fields, found = ep.result()
+                conn.send(('done', fields, found))
+                ep = None
+            else:
+                conn.send(('obs',) + ep.observe())
+        else:  # 'close'
+            break
+
+
+class VecRunner:
+    """vec engine: plans n_envs concurrent episodes in shared GPU batches (planning/vec.py) in this
+    process, while n_envs CPU worker processes (_env_worker) step and render their environments.
+
+    Every round, each running episode contributes its current frame; frames are encoded in one batch,
+    each agent updates its own state (observe), all chunks are planned in one batch (plan_batch), and
+    each env executes its next block. A finished slot immediately starts the next scene."""
+
+    def __init__(self, kind, checkpoint, world_model, config, n_envs, gpu, task, resolution, goals,
+                 compile=True, ctx=None):
+        os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu)
+        from assignment.training.planning import vec
+        self.vec = vec
+        self.kind, self.config, self.goals, self.n = kind, config, goals, n_envs
+        self.oracle = uses_oracle(kind, config)
+        template = make_agent(kind, checkpoint, world_model, config)
+        if not vec.supported(template):
+            raise ValueError(f'--engine vec does not support {type(template).__name__}; use --engine proc')
+        if compile:
+            vec.compile_networks(template)
+        self.agents = [template] + [template.clone() for _ in range(n_envs - 1)]
+        ctx = ctx or mp.get_context('spawn')
+        self.conns, self.procs = [], []
+        for _ in range(n_envs):
+            parent, child = ctx.Pipe()
+            proc = ctx.Process(target=_env_worker, args=(child, gpu, task, resolution), daemon=True)
+            proc.start()
+            self.conns.append(parent)
+            self.procs.append(proc)
+
+    def _start(self, slot, i, job):
+        _, _, _, _, seed, _, _, video, _, sample_seed, _ = job
+        episode_seed = seed + 1_000_000 * sample_seed
+        goal_frames = reset_agent(self.agents[slot], self.kind, self.config, self.goals, seed, episode_seed)
+        self.conns[slot].send(('reset', seed, episode_seed))
+        return dict(i=i, sample_seed=sample_seed, goal_frames=goal_frames, video=video, frames=[],
+                    agent_s=0., start=time.time())
+
+    def _finish(self, slot, st, fields, found):
+        agent = self.agents[slot]
+        if st['video']:
+            write_episode_video(st['video'], st['frames'])
+        gf = st['goal_frames']
+        goal_info = agent_info(agent, self.kind, len(gf) if gf is not None else 0, found, fields['steps'])
+        return episode_record(fields, goal_info, st['sample_seed'], st['agent_s'], time.time() - st['start'])
+
+    def run(self, jobs):
+        """Yields (job index, episode record) as episodes finish."""
+        import torch
+        pending = list(enumerate(jobs))[::-1]
+        slots = {}
+        for slot in range(self.n):
+            if pending:
+                slots[slot] = self._start(slot, *pending.pop())
+        while slots:
+            obs = {}
+            for slot in list(slots):
+                msg = self.conns[slot].recv()
+                while msg[0] == 'done':
+                    yield slots[slot]['i'], self._finish(slot, slots.pop(slot), msg[1], msg[2])
+                    if not pending:
+                        msg = None
+                        break
+                    slots[slot] = self._start(slot, *pending.pop())
+                    msg = self.conns[slot].recv()
+                if msg is not None:
+                    obs[slot] = msg[1:]  # (frame, truth)
+            if not obs:
+                continue
+            order = sorted(obs)
+            agents = [self.agents[s] for s in order]
+            t0 = time.time()
+            with torch.no_grad():
+                zs = self.vec.encode_batch(agents, np.stack([obs[s][0] for s in order]), self.n)
+                need = [k for k, (s, z) in enumerate(zip(order, zs))
+                        if agents[k].observe(z, obs[s][1] if self.oracle else None)]
+                plans = dict(zip(need, self.vec.plan_batch([agents[k] for k in need], self.n))) if need else {}
+                blocks = [a.act(*plans.get(k, (None, None))) for k, a in enumerate(agents)]
+            share = (time.time() - t0) / len(order)
+            for k, s in enumerate(order):
+                st = slots[s]
+                st['agent_s'] += share
+                if st['video']:
+                    frame, gf = obs[s][0], st['goal_frames']
+                    st['frames'].append(frame if gf is None else
+                                        np.concatenate([frame, goal_panel(agents[k], gf)], axis=0))
+                self.conns[s].send(('act', blocks[k]))
+
+    def close(self, kill=False):
+        for conn, proc in zip(self.conns, self.procs):
+            if not kill:
+                try:
+                    conn.send(('close',))
+                except (OSError, BrokenPipeError):
+                    pass
+            proc.join(0 if kill else 5)
+            if proc.is_alive():
+                proc.kill()
+                proc.join(1)
 
 
 def plan_stats(trace, found, total_steps):
@@ -583,14 +785,29 @@ def main():
                    help='Save per-frame latents + privileged labels (holding/contact/...) and events to '
                         'planning_eval/RUN/latents/scene_<seed>_s<sample_seed>.npz (probe training data)')
     p.add_argument('--videos', type=int, default=10, help='Number of episodes to record')
-    p.add_argument('--gpus', default='0')
-    p.add_argument('--workers', type=int, default=8)
+    p.add_argument('--engine', choices=('vec', 'proc'), default='vec',
+                   help="vec: one GPU process plans all --envs episodes in shared, CUDA-graphed batches while "
+                        "CPU worker processes run the physics (~7x faster). proc: the original engine, one "
+                        "whole episode per --workers process (needed for df / nopt kinds and --save-latents). "
+                        "The two differ in floating-point rounding only; compare runs of the same engine.")
+    p.add_argument('--envs', type=int, default=16, help='vec engine: episodes run in parallel')
+    p.add_argument('--no-compile', action='store_true', help='vec engine: run the networks eagerly')
+    p.add_argument('--gpus', default='0', help='GPU ids (the vec engine uses the first one only)')
+    p.add_argument('--workers', type=int, default=8, help='proc engine: worker processes')
     p.add_argument('--strict-det', action='store_true',
                    help="Also enable torch.use_deterministic_algorithms (slower; not needed for reproducibility)")
 
     args = p.parse_args()
     if is_goal_kind(args.kind) and not args.goals.exists():
         p.error(f'--goals path does not exist: {args.goals}')
+    if args.engine == 'vec':
+        base = parse_kind(args.kind)[0]
+        if base not in ('goal', 'goal-fwd', 'dps', 'dps-fwd'):
+            p.error(f'--engine vec does not support --kind {args.kind}; use --engine proc')
+        if args.save_latents:
+            p.error('--save-latents needs --engine proc')
+        if args.envs < 1:
+            p.error('--envs must be >= 1')
 
     out_dir = PROJECT_ROOT / 'planning_eval' / args.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -643,8 +860,22 @@ def main():
     for sig in (signal.SIGHUP, signal.SIGTERM):
         signal.signal(sig, _stop)
 
-    pool = ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=init_worker,
-                               initargs=(ctx.Value('i', 0), gpus))
+    pool = runner = None
+    if args.engine == 'proc':
+        pool = ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=init_worker,
+                                   initargs=(ctx.Value('i', 0), gpus))
+
+        def run_jobs(jobs):
+            futures[:] = [pool.submit(run_episode, job) for job in jobs]
+            index = {f: i for i, f in enumerate(futures)}
+            for future in as_completed(futures):
+                yield index[future], future.result()
+    else:
+        if len(gpus) > 1:
+            print(f'--engine vec uses one GPU: {gpus[0]} (ignoring {gpus[1:]})', flush=True)
+        runner = VecRunner(args.kind, str(args.checkpoint), wm, agent_config, args.envs, gpus[0], task,
+                           args.resolution, goals_path, compile=not args.no_compile, ctx=ctx)
+        run_jobs = runner.run
     try:
         for si, sample_seed in enumerate(args.seed):
             video_dir = out_dir / 'video'
@@ -655,8 +886,6 @@ def main():
                      str(out_dir / 'latents' / f'scene_{s}_s{sample_seed}.npz') if args.save_latents else None)
                     for i, s in enumerate(seeds)]
 
-            futures = [pool.submit(run_episode, job) for job in jobs]
-            index = {f: i for i, f in enumerate(futures)}
             results = [None] * len(jobs)
             per_seed_results[sample_seed] = results  # filled in place, so every checkpoint sees it
             placed_so_far, grasp_so_far, done = [], 0, 0
@@ -666,8 +895,8 @@ def main():
             if multi_seed:
                 print(f'\n--- seed {sample_seed} ---', flush=True)
 
-            for future in as_completed(futures):
-                results[index[future]] = future.result()
+            for i, r in run_jobs(jobs):
+                results[i] = r
                 # Checkpoint every episode the moment it finishes (atomic write).
                 save_outputs(out_dir, per_seed_results, target, args.kind, agent_config, seeds, task,
                              status='running')
@@ -716,15 +945,19 @@ def main():
     except KeyboardInterrupt:
         for f in futures:
             f.cancel()
-        _kill_workers(pool)
+        if pool is not None:
+            _kill_workers(pool)
 
     finally:
         for sig in (signal.SIGHUP, signal.SIGTERM):  # a second signal must not abort the final save
             signal.signal(sig, signal.SIG_IGN)
         save_outputs(out_dir, per_seed_results, target, args.kind, agent_config, seeds, task, interrupted)
-        if interrupted:
-            _kill_workers(pool)  # also covers non-KeyboardInterrupt errors
-        pool.shutdown(wait=not interrupted, cancel_futures=True)
+        if pool is not None:
+            if interrupted:
+                _kill_workers(pool)  # also covers non-KeyboardInterrupt errors
+            pool.shutdown(wait=not interrupted, cancel_futures=True)
+        if runner is not None:
+            runner.close(kill=interrupted)
         n = sum(r is not None for rs in per_seed_results.values() for r in rs)
         try:  # stdout is gone if the terminal was closed
             tag = f' (PARTIAL: {n} episodes)' if interrupted else ''
