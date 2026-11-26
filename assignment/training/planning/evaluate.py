@@ -346,7 +346,10 @@ def agent_info(agent, kind, n_goals, found, total_steps):
                                    **{k: v for k, v in e.items() if k != 'step'}}
                                   for e in agent.goal_events],
                      # [step, m, real_m, r_prev, r_m, r_next, r1_m, tstar_m], see agent._log_reach
-                     reach_trace=agent.reach_trace)
+                     reach_trace=agent.reach_trace,
+                     # [step, m, j_off, h_star, ratio_star, motion_sel, motion_med, motion_rank,
+                     #  reach_sel, reach_any], see agent._log_select
+                     select_trace=agent.select_trace)
     sw = Counter(e['type'] for e in agent.goal_events)
     goal_info['plan_stats']['switches'] = {t: int(sw[t]) for t in SWITCH_TYPES}
     if getattr(agent, 'recover', False):
@@ -623,6 +626,12 @@ def build_agent_config(args):
             config['probe_contact'] = str(args.probe_contact)
         else:
             config['goal_labels'] = str(args.goal_labels)
+    if is_goal_kind(args.kind) and (args.stage_drop or args.stage_gain or args.stage_log):
+        config['probe_holding'] = str(args.probe_holding)
+        config['probe_count'] = str(args.probe_count)
+        config['stage_drop'] = args.stage_drop
+        config['stage_gain'] = args.stage_gain
+        config['stage_gamma'] = args.stage_gamma
     if base in ('dps', 'dps-fwd'):
         config['guide_alpha'] = args.guide_alpha
         config['guide_start'] = args.guide_start
@@ -765,6 +774,16 @@ def main():
                         '(subgoals from --goal-labels, current state from the simulator)')
     p.add_argument('--probe-holding', type=Path, default=DEFAULT_PROBES[0], help='holding probe (-recover, probe labels)')
     p.add_argument('--probe-contact', type=Path, default=DEFAULT_PROBES[1], help='contact probe (-recover, probe labels)')
+    p.add_argument('--probe-count', type=Path, default=PROJECT_ROOT / 'checkpoints/probe/count-mlp-c1.pt',
+                   help='stack-count probe (count_probe.py) for stage-aware selection')
+    p.add_argument('--stage-drop', type=float, default=0.,
+                   help='goal kinds: penalty, in gaps of the active subgoal, per unit of imagined stage loss (drop)')
+    p.add_argument('--stage-gain', type=float, default=0.,
+                   help='goal kinds: bonus, in gaps of the active subgoal, per unit of imagined stage progress')
+    p.add_argument('--stage-gamma', type=float, default=1.,
+                   help='per-block discount of the drop penalty (an imagined drop at block h weighs gamma^h)')
+    p.add_argument('--stage-log', action='store_true',
+                   help='load the stage probes and log stage diagnostics in select_trace even with zero weights')
     p.add_argument('--goal-labels', type=Path, default=DEFAULT_GOAL_LABELS,
                    help='subgoal ground truth from goal_labels.py (-recover, oracle labels)')
     p.add_argument('--guide-alpha', type=float, default=0.1, help='DPS guidance strength (dps kind)')

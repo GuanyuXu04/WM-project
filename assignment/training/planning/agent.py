@@ -148,10 +148,22 @@ class GoalPlanningAgent(LatentPolicyAgent):
     recover, recover_labels, probes = False, 'probe', None  # failure recovery off by default
 
     def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, scoring='endpoint',
-                 recover=False, recover_labels='probe', probe_holding=None, probe_contact=None, **kwargs):
+                 recover=False, recover_labels='probe', probe_holding=None, probe_contact=None,
+                 stage_drop=0., stage_gain=0., stage_gamma=1., probe_count=None, **kwargs):
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
         self.scoring = scoring
+        # Stage-aware selection (see _stage_terms). probe_count alone (weights 0) only logs.
+        self.stage_drop, self.stage_gain, self.stage_gamma = stage_drop, stage_gain, stage_gamma
+        self.stage_probes = None
+        if probe_count:
+            from assignment.training.planning.count_probe import CountProbe
+            from assignment.training.planning.probe import HoldingProbe
+            if not probe_holding:
+                raise ValueError('stage scoring needs probe_holding and probe_count')
+            self.stage_probes = (HoldingProbe(probe_holding, device), CountProbe(probe_count, device))
+        elif stage_drop or stage_gain:
+            raise ValueError('stage_drop / stage_gain need probe_count (and probe_holding)')
         self.recover, self.recover_labels = recover, recover_labels
         self.probes = None
         if recover and recover_labels == 'probe':
@@ -171,7 +183,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.last_distance = self.goals = self.gap = None
         self.exhausted, self.calls, self.trace = False, 0, []
         self.goal_events, self.mode, self.reach_trace, self._z, self._advances = [], 'guided', [], None, []
-        self.recover_trace, self.last_event = [], {}
+        self.recover_trace, self.last_event, self.select_trace = [], {}, []
         if goal_frames is not None:
             self.goals = self._encode(np.asarray(goal_frames))
             prev = torch.cat([self._encode(np.asarray(init_frame)[None]), self.goals[:-1]])
@@ -366,9 +378,77 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self._log_reach(pred)
         best = 0
         if len(blocks) > 1:
-            self.last_distance = self._score_pred(pred)
-            best = int(self.last_distance.argmin())
+            score = self._score_pred(pred)
+            stage = self._stage_terms(pred) if self.stage_probes is not None else None
+            if stage is not None and (self.stage_drop or self.stage_gain):
+                # penalties in units of the active subgoal's gap: dropping a box (drawdown 1) costs
+                # stage_drop gaps of squared latent distance, one stage of progress earns stage_gain gaps
+                score = score+self.gap[self.index]*(self.stage_drop*stage[0]-self.stage_gain*stage[1])
+            self.last_distance = score
+            best = int(score.argmin())
+            self._log_select(pred, best, stage)
         return blocks[best]
+
+    def _stage(self, z):
+        """Soft task stage of raw latents (..., d): 2 * E[boxes in the stack] + p(box held).
+        Grasp+lift: +1; placement: +1 (count +1, hold -1); drop: -1; stack collapse: -2 per box."""
+        hold, count = self.stage_probes
+        return 2*count.expected(z)+hold.prob(z[..., None, :])
+
+    def _stage_terms(self, pred):
+        """(drawdown, gain), each (n,), of imagined trajectories pred (n, H, d) from the real stage s0.
+          S_h      stage of z_hat_h, with S_0 = s0 the stage of the current real latent
+          drawdown max_h gamma^(h-1) * (max_{h'<=h} S_h' - max_{h'>=h} S_h'): the earliest stage loss that
+                   is not recovered later in the horizon (a placement whose count shows up a few
+                   blocks after the release is a transient dip, not a loss)
+          gain     max(0, max_h min_{h'>=h} S_h' - s0): stage level held until the end of the horizon"""
+        s0 = self._stage(self._z[None])[0]
+        S = torch.cat([s0.expand(len(pred), 1), self._stage(pred)], 1)  # (n, H+1)
+        run_max = S.cummax(1).values
+        fut_max = S.flip(1).cummax(1).values.flip(1)
+        fut_min = S.flip(1).cummin(1).values.flip(1)
+        w = self.stage_gamma**torch.arange(S.size(1)-1, device=S.device, dtype=S.dtype)
+        drawdown = ((run_max-fut_max)[:, 1:].clamp(min=0)*w).amax(1)
+        gain = (fut_min[:, 1:].amax(1)-s0).clamp(min=0)
+        return drawdown, gain
+
+    def _log_select(self, pred, best, stage=None):
+        """Diagnostics of the chosen candidate (read-only). Appends to self.select_trace
+          [step, m, j_off, h_star, ratio_star, motion_sel, motion_med, motion_rank, reach_sel, reach_any]
+        plus, with stage probes loaded,
+          [s0, drawdown_sel, drawdown_min, drop_frac, gain_sel, gain_max]
+        (s0 the real stage; drop_frac the fraction of candidates with drawdown > 0.5; see _stage_terms)
+        over the remaining subgoals j = m..M-1, with ratios ||.||^2 / gap_j as in the tau test:
+          j_off, h_star  subgoal offset j-m and horizon step (0-based block) where the chosen candidate's
+                         min_{h,j} ||z_hat_h - g_j||^2 is attained ('forward' scoring's argmin)
+          ratio_star     that distance / gap_j
+          motion_*       max_h ||z_hat_h - z||^2 / gap_m: how far the imagined trajectory moves from the
+                         current latent; _sel for the chosen one, _med median over candidates,
+                         _rank fraction of candidates that move less than the chosen one (0 = stillest)
+          reach_sel/any  furthest offset j-m whose ratio < tau somewhere on the chosen trajectory /
+                         on any candidate (-1: none), i.e. which subgoal the WM thinks gets reached
+        """
+        m, G, gap = self.index, self.goals[self.index:], self.gap[self.index:]
+        d = (pred[:, :, None]-G[None, None]).square().sum(-1)/gap  # (n, H, J) gap-normalised
+        dmin = d.amin(dim=1)  # (n, J) min over horizon
+        ds = d[best]
+        flat = int(ds.argmin())
+        h_star, j_off = divmod(flat, ds.size(1))
+        motion = (pred-self._z).square().sum(-1).amax(dim=1)/self.gap[m]  # (n,)
+        reached = dmin < self.tau  # (n, J)
+        offs = torch.arange(reached.size(1), device=reached.device)
+        furthest = torch.where(reached, offs, torch.full_like(offs, -1)).amax(dim=1)  # (n,)
+        row = [
+            self.calls*STRIDE, m, j_off, h_star, round(float(ds.view(-1)[flat]), 4),
+            round(float(motion[best]), 4), round(float(motion.median()), 4),
+            round(float((motion < motion[best]).float().mean()), 3),
+            int(furthest[best]), int(furthest.max())]
+        if stage is not None:
+            dd, gain = stage
+            row += [round(float(self._stage(self._z[None])[0]), 3),
+                    round(float(dd[best]), 3), round(float(dd.min()), 3), round(float((dd > .5).float().mean()), 3),
+                    round(float(gain[best]), 3), round(float(gain.max()), 3)]
+        self.select_trace.append(row)
 
     def _record_switches(self, mode):
         """Log this step's real-state advances, and a policy_on event when pure policy starts.
