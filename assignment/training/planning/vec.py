@@ -1,17 +1,14 @@
-"""Batched planning across many GoalPlanningAgent / DPSGoalAgent instances that share one set of networks.
+"""Batched planning across many GoalPlanningAgent instances that share one set of networks.
 
-The networks are small (policy ~39M, world model ~18M params) and a DPS replanning step is ~100
-sequential tiny kernels (16 autoregressive world-model steps x 5 guided ODE steps, plus backward),
-so a single agent leaves the GPU idle: one step costs ~the same at batch 4 as at batch 64, and
-several processes sharing a GPU only add context-switch overhead. plan_batch() therefore runs the
-replanning of every env in one batch, padded to a fixed size so the shapes never change (which lets
-CUDA graphs replay instead of re-launching every kernel; see compile_networks()).
+The networks are small (policy ~39M, world model ~18M params), so a single agent leaves the GPU
+idle: one step costs ~the same at batch 16 as at batch 256, and several processes sharing a GPU
+only add context-switch overhead. plan_batch() therefore runs the replanning of every env in one
+batch, padded to a fixed size so the shapes never change (which lets CUDA graphs replay instead of
+re-launching every kernel; see compile_networks()).
 
 Equivalence with GoalPlanningAgent._plan, per agent:
   * each agent draws its initial noise from its own generator, in the same order as unbatched
     (so its sample sequence does not depend on which other agents share the batch);
-  * the DPS loss is a sum of per-agent goal distances, so each row's gradient is the gradient of its
-    own agent's loss, and the guidance gradient is normalised per row exactly as before;
   * candidates are chosen by each agent's own _choose (scoring, reach logging, last_distance).
 Only floating-point rounding differs (batch-size dependent kernels, compiled fusion).
 """
@@ -91,38 +88,9 @@ def _predict(agents, n, blocks, size):
     return pred[:rows].float()
 
 
-def _dps(agents, n, size):
-    """Batched DPSGoalAgent._propose (without its final _predict)."""
-    a0 = agents[0]
-    h, ad = a0.generate, a0.policy.cfg.action_dim
-    rows = len(agents)*n
-    x = _pad(_noise(agents, n, (h, ad), a0.device), size)
-    z_ctx = _pad(_context(agents, n), size)
-    for s in range(a0.n_steps):
-        t_now, t_next = 1.0-s/a0.n_steps, 1.0-(s+1)/a0.n_steps
-        with a0._autocast():
-            v = a0.policy(z_ctx, x, torch.full((size, h), t_now, device=a0.device)).float()
-        if t_now <= a0.guide_start:
-            a_hat = (x-t_now*v).detach().requires_grad_(True)
-            with torch.enable_grad():
-                frames, acts = _rollout_inputs(agents, n, a_hat[:rows])
-                with a0._autocast():
-                    act_emb = a0.encoder.action_encoder(_pad(acts, size))
-                    pred = a0._differentiable_rollout(_pad(frames, size), act_emb, h)[:rows].float()
-                loss = sum(a._score_pred(pred[i*n:(i+1)*n]).sum() for i, a in enumerate(agents))
-                loss.backward()
-            grad = a_hat.grad
-            grad = grad/grad.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1).clamp(min=1e-8)
-            x = x+(t_next-t_now)*v-a0.guide_alpha*(1.0/a0.n_steps)*grad
-        else:
-            x = x+(t_next-t_now)*v
-    return x[:rows].detach()
-
-
 def supported(agent):
-    from assignment.training.planning.agent import DPSGoalAgent, GoalPlanningAgent, NoiseOptGoalAgent
-    return isinstance(agent, GoalPlanningAgent) and not isinstance(agent, NoiseOptGoalAgent) and \
-        agent.lag == 0 and (type(agent) is GoalPlanningAgent or isinstance(agent, DPSGoalAgent))
+    from assignment.training.planning.agent import GoalPlanningAgent
+    return type(agent) is GoalPlanningAgent and agent.lag == 0
 
 
 @torch.no_grad()
@@ -140,7 +108,6 @@ def plan_batch(agents, size):
     """Plan a chunk for every agent (all of one class/config, all needing a plan).
 
     size: max number of agents (fixed batch = size * candidates). Returns [(chunk, mode)]."""
-    from assignment.training.planning.agent import DPSGoalAgent
     out = [None]*len(agents)
     a0 = agents[0]
     c = a0.candidates
@@ -160,13 +127,10 @@ def plan_batch(agents, size):
             groups[len(a.frames)].append(i)
     for idx in groups.values():
         sub = [agents[i] for i in idx]
-        if isinstance(a0, DPSGoalAgent):
-            blocks = _dps(sub, c, size*c)
-        else:
-            blocks = _integrate_prior(a0, _noise(sub, c, (a0.generate, a0.policy.cfg.action_dim), a0.device),
-                                      _context(sub, c), size*c)
+        blocks = _integrate_prior(a0, _noise(sub, c, (a0.generate, a0.policy.cfg.action_dim), a0.device),
+                                  _context(sub, c), size*c)
         pred = _predict(sub, c, blocks, size*c) if c > 1 else None
         for k, i in enumerate(idx):
             out[i] = (agents[i]._choose(blocks[k*c:(k+1)*c], None if pred is None else pred[k*c:(k+1)*c]),
-                      'guided')
+                      agents[i].mode)
     return out

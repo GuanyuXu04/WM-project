@@ -31,17 +31,17 @@ DEFAULT_GOALS = PROJECT_ROOT / 'checkpoints/stack-baseline/goals-every80.npz'
 # variation is handled statistically (see compare.py).
 
 # Base planners and their failure-recovery variants (<base>-recover, see GoalPlanningAgent).
-BASE_GOAL_KINDS = ('goal', 'goal-fwd', 'dps', 'dps-fwd', 'nopt', 'nopt-fwd')
-RECOVER_BASES = ('goal', 'goal-fwd', 'dps', 'dps-fwd')  # TODO: nopt / nopt-fwd recovery variants
+BASE_GOAL_KINDS = ('goal', 'goal-fwd')
+RECOVER_BASES = ('goal', 'goal-fwd')
 KINDS = ('df',) + BASE_GOAL_KINDS + tuple(f'{b}-recover' for b in RECOVER_BASES)
 DEFAULT_PROBES = (PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt',
                   PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt')
-DEFAULT_GOAL_LABELS = PROJECT_ROOT / 'checkpoints/stack-baseline/goal-labels-every80.npz'
-SWITCH_TYPES = ('advance', 'skip', 'catch_up', 'released', 'policy_on')
+DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count-mlp-c1.pt'
+SWITCH_TYPES = ('advance', 'skip', 'catch_up', 'recover_grasp', 'recover_sync', 'policy_on')
 
 
 def parse_kind(kind):
-    """'dps-fwd-recover' -> ('dps-fwd', True); 'goal' -> ('goal', False)."""
+    """'goal-fwd-recover' -> ('goal-fwd', True); 'goal' -> ('goal', False)."""
     if kind.endswith('-recover'):
         return kind[:-len('-recover')], True
     return kind, False
@@ -110,26 +110,22 @@ def make_agent(kind, checkpoint, world_model, config):
     key = (kind, checkpoint, world_model, json.dumps(config, sort_keys=True))
     if key not in _worker:
         _worker.clear()
-        from assignment.training.planning.agent import (
-            DPSGoalAgent, GoalPlanningAgent, LatentPolicyAgent, NoiseOptGoalAgent,
-        )
+        from assignment.training.planning.agent import GoalPlanningAgent, LatentPolicyAgent
         base, recover = parse_kind(kind)
         if recover and base not in RECOVER_BASES:
-            raise NotImplementedError(f'failure recovery is not supported for {base} yet')  # TODO
+            raise NotImplementedError(f'failure recovery is not supported for {base} yet')
         kwargs = dict(config)
         if world_model:
             kwargs.setdefault('world_model', world_model)
         if base == 'df':
             _worker[key] = LatentPolicyAgent(checkpoint, 'cuda', **kwargs)
-        else:
+        elif base in BASE_GOAL_KINDS:
             kwargs['scoring'] = 'forward' if base.endswith('-fwd') else 'endpoint'
-            kwargs.pop('goal_labels', None)  # read by run_episode, not an agent argument
             if recover:
                 kwargs['recover'] = True
-            cls = {'goal': GoalPlanningAgent, 'dps': DPSGoalAgent, 'nopt': NoiseOptGoalAgent}.get(base.split('-')[0])
-            if cls is None:
-                raise ValueError(kind)
-            _worker[key] = cls(checkpoint, 'cuda', **kwargs)
+            _worker[key] = GoalPlanningAgent(checkpoint, 'cuda', **kwargs)
+        else:
+            raise ValueError(kind)
     return _worker[key]
 
 
@@ -148,22 +144,30 @@ def scene_goal_frames(path, seed):
 # Video annotation of the active-subgoal panel.
 FLASH = 4  # frames a recovery event stays highlighted
 EVENT_STYLE = (  # (event, border colour, label), highest priority first
+    ('recover_sync', (40, 200, 90), 'SYNC'),
+    ('recover_grasp', (220, 60, 40), 'RECOVER'),
     ('catch_up', (40, 110, 230), 'CATCH-UP'),
-    ('released', (220, 40, 40), 'RELEASED'),
 )
 
 
 def goal_panel(agent, goal_frames):
-    """Active subgoal image annotated with 'm=<index>/<last>' and, for -recover planners, the subgoal
-    type, the current hand state H/C and the latest recovery event (coloured border)."""
+    """Active subgoal image annotated with 'm=<index>/<last>' and, for -recover planners, the active
+    mode, probe state H/C/k, and the latest switch event (coloured border)."""
     from PIL import Image, ImageDraw
-    panel = goal_frames[min(agent.index, len(goal_frames) - 1)].copy()
+    idx = min(agent.index, len(goal_frames) - 1)
+    panel = goal_frames[idx].copy()
     color, label = None, ''
     if getattr(agent, 'recover', False):
-        label = f'{agent.types[agent.index].upper()} H{int(bool(agent.H))}C{int(bool(agent.C))}'
+        h_flag = int(bool(agent._fwd_H))
+        c_flag = int(bool(agent._rec_C))
+        k_val = getattr(agent, 'k_real', 0)
+        gh_tag = 'HOLD' if (agent.goal_hold_fwd and agent.goal_hold_fwd[idx]) else 'FREE'
+        label = f'{gh_tag} H{h_flag}C{c_flag} k={k_val}'
         if agent.mode == 'exhausted':
             color, label = (150, 60, 200), 'DONE (policy)'
             panel = (panel * .45).astype(np.uint8)
+        elif agent.mode == 'recover_grasp':
+            color, label = (220, 60, 40), f'RECOVER-GRASP H{h_flag}C{c_flag} k={k_val}'
         else:
             for ev, col, lab in EVENT_STYLE:
                 k = agent.last_event.get(ev)
@@ -354,11 +358,8 @@ def agent_info(agent, kind, n_goals, found, total_steps):
     goal_info['plan_stats']['switches'] = {t: int(sw[t]) for t in SWITCH_TYPES}
     if getattr(agent, 'recover', False):
         goal_info.update(
-            goal_types=agent.types,
-            goal_h_req=[int(x) for x in agent.h_req],
-            goal_label_probs=agent.goal_label_probs,
-            # [step, m, type of g_m, H, C, p_hold, p_contact, ratio_m, ratio_m+1] per agent frame
-            # (after the update; ratio_j = ||z - g_j||^2 / gap_j, the tau test is ratio < tau)
+            stage_carry=agent.stage_carry,
+            # [step, m, mode, H, C, k_real, p_hold, p_contact] per agent frame
             recover_trace=agent.recover_trace)
     return goal_info
 
@@ -378,14 +379,8 @@ def reset_agent(agent, kind, config, goals, seed, episode_seed):
         agent.reset(episode_seed)
         return None
     goal_frames, init_frame = scene_goal_frames(goals, seed)
-    oracle = parse_kind(kind)[1] and config.get('recover_labels') == 'oracle'
-    agent.reset(goal_frames, init_frame, episode_seed,
-                **({'goal_labels': scene_goal_labels(config['goal_labels'], seed)} if oracle else {}))
+    agent.reset(goal_frames, init_frame, episode_seed)
     return goal_frames
-
-
-def uses_oracle(kind, config):
-    return is_goal_kind(kind) and parse_kind(kind)[1] and config.get('recover_labels') == 'oracle'
 
 
 def write_episode_video(video, frames):
@@ -402,14 +397,13 @@ def run_episode(job):
     seed_globals(episode_seed)
     agent = make_agent(kind, checkpoint, world_model, config)
     goal_frames = reset_agent(agent, kind, config, goals, seed, episode_seed)
-    oracle = uses_oracle(kind, config)
     ep = EpisodeEnv(seed, task_kwargs, resolution)
     frames, agent_s = [], 0.
     lat = defaultdict(list)  # per-frame latents + privileged labels (--save-latents)
     while True:
-        frame, truth = ep.observe()
+        frame, _ = ep.observe()
         t0 = time.time()
-        block = agent.step(frame, truth=truth) if oracle else agent.step(frame)
+        block = agent.step(frame)
         agent_s += time.time() - t0
         if latents:
             log_frame(lat, ep.step_i, agent.last_z, ep.env.env.history[-1], ep.env.members)
@@ -468,7 +462,6 @@ class VecRunner:
         from assignment.training.planning import vec
         self.vec = vec
         self.kind, self.config, self.goals, self.n = kind, config, goals, n_envs
-        self.oracle = uses_oracle(kind, config)
         template = make_agent(kind, checkpoint, world_model, config)
         if not vec.supported(template):
             raise ValueError(f'--engine vec does not support {type(template).__name__}; use --engine proc')
@@ -528,8 +521,7 @@ class VecRunner:
             t0 = time.time()
             with torch.no_grad():
                 zs = self.vec.encode_batch(agents, np.stack([obs[s][0] for s in order]), self.n)
-                need = [k for k, (s, z) in enumerate(zip(order, zs))
-                        if agents[k].observe(z, obs[s][1] if self.oracle else None)]
+                need = [k for k, z in enumerate(zs) if agents[k].observe(z)]
                 plans = dict(zip(need, self.vec.plan_batch([agents[k] for k in need], self.n))) if need else {}
                 blocks = [a.act(*plans.get(k, (None, None))) for k, a in enumerate(agents)]
             share = (time.time() - t0) / len(order)
@@ -620,12 +612,11 @@ def build_agent_config(args):
         config['tau'] = args.tau
     base, recover = parse_kind(args.kind)
     if recover:
-        config['recover_labels'] = args.recover_labels
-        if args.recover_labels == 'probe':
-            config['probe_holding'] = str(args.probe_holding)
-            config['probe_contact'] = str(args.probe_contact)
-        else:
-            config['goal_labels'] = str(args.goal_labels)
+        config['probe_holding'] = str(args.probe_holding)
+        config['probe_contact'] = str(args.probe_contact)
+        config['probe_count'] = str(args.probe_count)
+        config['recover_settle_steps'] = args.recover_settle_steps
+        config['recover_stall_steps'] = args.recover_stall_steps
     elif base.endswith('-fwd'):
         config['probe_holding'] = str(args.probe_holding)
     if is_goal_kind(args.kind) and (args.stage_drop or args.stage_gain or args.stage_log):
@@ -634,13 +625,6 @@ def build_agent_config(args):
         config['stage_drop'] = args.stage_drop
         config['stage_gain'] = args.stage_gain
         config['stage_gamma'] = args.stage_gamma
-    if base in ('dps', 'dps-fwd'):
-        config['guide_alpha'] = args.guide_alpha
-        config['guide_start'] = args.guide_start
-    if base in ('nopt', 'nopt-fwd'):
-        config['opt_steps'] = args.opt_steps
-        config['opt_lr'] = args.opt_lr
-        config['opt_lam'] = args.opt_lam
     if args.generate is not None:
         config['generate'] = args.generate
     config['execute'] = args.execute
@@ -765,19 +749,20 @@ def main():
     p.add_argument('--goals', type=Path, default=DEFAULT_GOALS)
 
     p.add_argument('--kind', choices=KINDS, default='goal',
-                   help='Planner; a -recover suffix adds box-loss recovery driven by hand-state labels')
+                   help='Planner; a -recover suffix adds closed-loop slip/stall subgoal recovery')
     p.add_argument('--candidates', type=int, default=16, help='Candidate chunks per replanning step (goal kinds)')
     p.add_argument('--execute', type=int, default=1, help='Blocks to execute per replanning step')
     p.add_argument('--generate', type=int, default=None, help='Blocks to generate per candidate (default: policy horizon)')
     p.add_argument('--n-steps', type=int, default=10, help='Diffusion sampling steps')
     p.add_argument('--tau', type=float, default=0.25, help='Goal advancement threshold (goal kinds)')
-    p.add_argument('--recover-labels', choices=('probe', 'oracle'), default='probe',
-                   help='-recover kinds: hand-state labels from the latent probes, or simulator ground truth '
-                        '(subgoals from --goal-labels, current state from the simulator)')
-    p.add_argument('--probe-holding', type=Path, default=DEFAULT_PROBES[0], help='holding probe (-recover, probe labels)')
-    p.add_argument('--probe-contact', type=Path, default=DEFAULT_PROBES[1], help='contact probe (-recover, probe labels)')
-    p.add_argument('--probe-count', type=Path, default=PROJECT_ROOT / 'checkpoints/probe/count-mlp-c1.pt',
-                   help='stack-count probe (count_probe.py) for stage-aware selection')
+    p.add_argument('--probe-holding', type=Path, default=DEFAULT_PROBES[0], help='holding probe (-fwd and -recover)')
+    p.add_argument('--probe-contact', type=Path, default=DEFAULT_PROBES[1], help='contact probe (-recover)')
+    p.add_argument('--probe-count', type=Path, default=DEFAULT_COUNT_PROBE,
+                   help='stack-count probe (count_probe.py) for -recover and stage-aware selection')
+    p.add_argument('--recover-settle-steps', type=int, default=10,
+                   help='-recover: consecutive empty/out-of-contact frames after H: 1->0 before verifying drop')
+    p.add_argument('--recover-stall-steps', type=int, default=80,
+                   help='-recover: empty/out-of-contact frames at unchanged subgoal before switching box')
     p.add_argument('--stage-drop', type=float, default=0.,
                    help='goal kinds: penalty, in gaps of the active subgoal, per unit of imagined stage loss (drop)')
     p.add_argument('--stage-gain', type=float, default=0.,
@@ -786,13 +771,6 @@ def main():
                    help='per-block discount of the drop penalty (an imagined drop at block h weighs gamma^h)')
     p.add_argument('--stage-log', action='store_true',
                    help='load the stage probes and log stage diagnostics in select_trace even with zero weights')
-    p.add_argument('--goal-labels', type=Path, default=DEFAULT_GOAL_LABELS,
-                   help='subgoal ground truth from goal_labels.py (-recover, oracle labels)')
-    p.add_argument('--guide-alpha', type=float, default=0.1, help='DPS guidance strength (dps kind)')
-    p.add_argument('--guide-start', type=float, default=0.5, help='DPS: only guide when t <= this (dps kind)')
-    p.add_argument('--opt-steps', type=int, default=5, help='Noise-opt: Adam iterations (nopt kind)')
-    p.add_argument('--opt-lr', type=float, default=0.01, help='Noise-opt: Adam learning rate (nopt kind)')
-    p.add_argument('--opt-lam', type=float, default=0.01, help='Noise-opt: L2 regularisation weight (nopt kind)')
 
     p.add_argument('--seed', type=int, nargs='+', default=[0], help='Sample seed(s)')
     p.add_argument('--episodes', type=int, default=100, help='Number of scenes')
@@ -823,7 +801,7 @@ def main():
         p.error(f'--goals path does not exist: {args.goals}')
     if args.engine == 'vec':
         base = parse_kind(args.kind)[0]
-        if base not in ('goal', 'goal-fwd', 'dps', 'dps-fwd'):
+        if base not in ('goal', 'goal-fwd'):
             p.error(f'--engine vec does not support --kind {args.kind}; use --engine proc')
         if args.save_latents:
             p.error('--save-latents needs --engine proc')

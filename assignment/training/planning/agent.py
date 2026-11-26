@@ -74,40 +74,14 @@ class LatentPolicyAgent:
 
 # Plan modes recorded in GoalPlanningAgent.trace (one entry per replanning step).
 #   guided    : plan towards the active subgoal g_m
-#   exhausted : (-recover only) no subgoal left (last one reached, or the last box's segment was
-#               left) -> pure policy for the rest of the episode
+#   exhausted : (-recover, non-forward fallback) no subgoal left -> pure policy
 MODES = ('guided', 'exhausted')
 POLICY_MODES = ('exhausted',)
 
-# Subgoal frame types for the -recover planners (from hand-state labels h_j, c_j of each subgoal).
-FREE, GRASP, CARRY, PLACE = 'free', 'grasp', 'carry', 'place'
-
-
-def frame_types(hold, contact):
-    """Type of each subgoal from its hand-state labels:
-      carry  h=1, c=1
-      place  h=0, c=1, previous subgoal h=1
-      grasp  h=0, c=1, previous subgoal h=0
-      free   c=0 (h=1, c=0 is not expected and also counts as free)"""
-    types = []
-    for j, (h, c) in enumerate(zip(hold, contact)):
-        if not c:
-            types.append(FREE)
-        elif h:
-            types.append(CARRY)
-        elif j and hold[j-1]:
-            types.append(PLACE)
-        else:
-            types.append(GRASP)
-    return types
-
-
-def required_hold(types):
-    """h_req of each subgoal: whether it can only be reached with a box in hand (carry, place)."""
-    return [t in (CARRY, PLACE) for t in types]
-
-
-DEFAULT_HOLDING_PROBE = Path(__file__).resolve().parents[3] / 'checkpoints/probe/holding-mlp-c1.pt'
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
+DEFAULT_HOLDING_PROBE = PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt'
+DEFAULT_CONTACT_PROBE = PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt'
+DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count-mlp-c1.pt'
 
 
 def _segment_ends(goal_hold):
@@ -139,92 +113,104 @@ class GoalPlanningAgent(LatentPolicyAgent):
       2. Draw `candidates` chunks of `generate` action blocks from the policy.
       3. Roll each candidate chunk forward in the world model from the last C<=3 real frame
          latents (and the action blocks executed between them) to predict latents z_hat.
-      4. Execute the first `execute` blocks of the candidate whose final predicted latent
-         z_hat_{k+generate} is closest in squared L2 distance to the active subgoal g_m.
+      4. Execute the first `execute` blocks of the lowest-cost candidate chunk.
 
-    Goals are an ordered subgoal sequence; the index advances monotonically
-    while ||z - g_m||_2^2 < tau * ||g_m - g_{m-1}||_2^2, with g_{-1} the latent of init_frame.
-    Call reset(goal_frames, init_frame, seed) per episode and step(frame) every STRIDE steps.
-
-    Failure recovery (recover=True). Every subgoal gets hand-state labels h_j (box lifted and held)
-    and c_j (hand pressing a box), from probes on its latent (recover_labels='probe') or given
-    ground truth (reset(..., goal_labels=(h, c)), 'oracle'), a type free/grasp/carry/place
-    (frame_types) and h_req_j = type_j in (carry, place): whether g_j needs a box in hand.
-    A box's segment is its grasp/carry/place frames; it ends at the last frame of its held stretch,
-    and next_free(m) is the first subgoal after that stretch with h_req == 0 (usually the next
-    empty-hand frame). Each step, with H, C the current hand state (probes on z_k, or
-    step(frame, truth=(h, c)) for the oracle), each debounced (changes only after 2 consecutive
-    agreeing frames):
-      1. tau advance: m += 1 while ||z - g_m||^2 < tau * ||g_m - g_{m-1}||^2.
-      2. H just became 1 and h_req[m] == 0 (box picked up while the index is still at the
-         approach/grasp frames): m <- next subgoal with h_req == 1.
-      3. While g_m is in a box's segment (type != free), remember whether the hand has touched a box
-         (H or C). Once it has, and the hand is then empty and out of contact (not H and not C), the
-         box was let go -- put down, slipped while carried, or not held on the grasp. These cannot
-         be told apart and need not be: once the hand has touched the box it may have moved, so
-         the rest of this box's segment is stale either way. m <- next_free(m).
-    Before the hand touches anything, the planner chases g_m as usual (also a carry frame: planning
-    towards it includes grasping). When no subgoal is left the agent runs the pure policy.
+    Closed-loop slip/stall subgoal recovery (recover=True):
+      Keeps candidate scoring 100% identical to normal goal-fwd and only switches the active
+      subgoal index m when frozen latent probes (holding, contact, stack-count) confirm a failure:
+        * Drop switch: after H transitions 1 -> 0 and the hand is completely out of contact
+          (not H and not C) for `recover_settle_steps` frames, if CountProbe shows the stack count
+          did not increase, marks stage desync and (if m is stuck on a carry subgoal) advances m
+          to the next untouched box's pre-grasp subgoal.
+        * Stall switch: if not H and not C and m does not advance for `recover_stall_steps` frames
+          (or reaches the final subgoal before 4 boxes are stacked), switches m to the next box's
+          pre-grasp subgoal.
+        * Stage sync & resume: once the next box is grasped and held for 3 frames, reads the real
+          stack height k in {0,1,2,3} from CountProbe, redirects m to layer (k+1)'s tower carry
+          subgoal, and after retracting past post-place resumes at the next unvisited box segment.
     """
 
-    guided = False  # True when _propose steers samples towards the goal (DPS, noise-opt)
     scoring = 'endpoint'
     hold_probe = None
+    contact_probe = None
+    count_probe = None
     fwd_horizon_start, fwd_bonus, fwd_hold_weight = 2, 0.05, 1.5
-    recover, recover_labels, probes = False, 'probe', None  # failure recovery off by default
+    recover = False
+    recover_settle_steps, recover_stall_steps = 10, 80
 
     def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, scoring='endpoint',
-                 recover=False, recover_labels='probe', probe_holding=None, probe_contact=None,
+                 recover=False, probe_holding=None, probe_contact=None,
                  stage_drop=0., stage_gain=0., stage_gamma=1., probe_count=None,
-                 fwd_horizon_start=2, fwd_bonus=0.05, fwd_hold_weight=1.5, **kwargs):
+                 fwd_horizon_start=2, fwd_bonus=0.05, fwd_hold_weight=1.5,
+                 recover_settle_steps=10, recover_stall_steps=80, **kwargs):
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
         self.scoring = scoring
         self.fwd_horizon_start, self.fwd_bonus, self.fwd_hold_weight = fwd_horizon_start, fwd_bonus, fwd_hold_weight
-        # Stage-aware selection (see _stage_terms). probe_count alone (weights 0) only logs.
+        self.recover = recover
+        self.recover_settle_steps = recover_settle_steps
+        self.recover_stall_steps = recover_stall_steps
+        # Stage-aware selection (see _stage_terms). probe_count alone (weights 0) only logs unless recover=True.
         self.stage_drop, self.stage_gain, self.stage_gamma = stage_drop, stage_gain, stage_gamma
         self.stage_probes = None
-        if probe_count:
+        if stage_drop or stage_gain:
+            from assignment.training.planning.count_probe import CountProbe
+            from assignment.training.planning.probe import HoldingProbe
+            if not (probe_holding and probe_count):
+                raise ValueError('stage_drop / stage_gain need probe_count and probe_holding')
+            self.stage_probes = (HoldingProbe(probe_holding, device), CountProbe(probe_count, device))
+        elif probe_count and not recover:
             from assignment.training.planning.count_probe import CountProbe
             from assignment.training.planning.probe import HoldingProbe
             if not probe_holding:
                 raise ValueError('stage scoring needs probe_holding and probe_count')
             self.stage_probes = (HoldingProbe(probe_holding, device), CountProbe(probe_count, device))
-        elif stage_drop or stage_gain:
-            raise ValueError('stage_drop / stage_gain need probe_count (and probe_holding)')
-        self.recover, self.recover_labels = recover, recover_labels
-        self.probes = None
-        if recover and recover_labels == 'probe':
+
+        self.hold_probe = self.stage_probes[0] if self.stage_probes is not None else None
+        if self.hold_probe is None and (scoring == 'forward' or recover):
+            hp_path = Path(probe_holding) if probe_holding else DEFAULT_HOLDING_PROBE
+            if recover and not hp_path.exists():
+                raise FileNotFoundError(f'recover=True requires holding probe at {hp_path}')
+            if hp_path.exists():
+                from assignment.training.planning.probe import HoldingProbe
+                self.hold_probe = HoldingProbe(hp_path, device)
+
+        self.contact_probe = None
+        self.count_probe = self.stage_probes[1] if self.stage_probes is not None else None
+        if recover:
+            from assignment.training.planning.count_probe import CountProbe
             from assignment.training.planning.probe import HoldingProbe
-            if not (probe_holding and probe_contact):
-                raise ValueError('recover with probe labels needs probe_holding and probe_contact')
-            self.probes = (HoldingProbe(probe_holding, device), HoldingProbe(probe_contact, device))
-        elif recover and recover_labels != 'oracle':
-            raise ValueError(f"recover_labels must be 'probe' or 'oracle', got {recover_labels!r}")
-        self.hold_probe = None
-        if scoring == 'forward':
-            if self.probes is not None:
-                self.hold_probe = self.probes[0]
-            elif self.stage_probes is not None:
-                self.hold_probe = self.stage_probes[0]
-            else:
-                hp_path = Path(probe_holding) if probe_holding else DEFAULT_HOLDING_PROBE
-                if hp_path.exists():
-                    from assignment.training.planning.probe import HoldingProbe
-                    self.hold_probe = HoldingProbe(hp_path, device)
-            if self.hold_probe is not None:
-                for p in self.hold_probe.model.parameters():
+            cp_path = Path(probe_contact) if probe_contact else DEFAULT_CONTACT_PROBE
+            kp_path = Path(probe_count) if probe_count else DEFAULT_COUNT_PROBE
+            if not cp_path.exists():
+                raise FileNotFoundError(f'recover=True requires contact probe at {cp_path}')
+            if not kp_path.exists():
+                raise FileNotFoundError(f'recover=True requires count probe at {kp_path}')
+            self.contact_probe = HoldingProbe(cp_path, device)
+            if self.count_probe is None:
+                self.count_probe = CountProbe(kp_path, device)
+
+        for pr in (self.hold_probe, self.contact_probe, self.count_probe):
+            if pr is not None:
+                for p in pr.model.parameters():
                     p.requires_grad_(False)
         self.goals = None
 
-    def reset(self, goal_frames=None, init_frame=None, seed=None, goal_labels=None):
+    def reset(self, goal_frames=None, init_frame=None, seed=None):
         if goal_frames is not None and init_frame is None:
             raise ValueError('init_frame is required with goal_frames')
         super().reset(seed)
         self.frames, self.executed, self.index = [], [], 0
         self.last_distance = self.goals = self.gap = self.score_gap = None
         self.goal_hold_fwd = self.goal_hold_t = self.seg_end = self._fwd_H = None
-        self._fwd_raw_h, self._fwd_rising_H, self._seg_held = [], False, False
+        self.segments, self.stage_carry = [], []
+        self._fwd_raw_h, self._fwd_rising_H, self._fwd_falling_H, self._seg_held = [], False, False, False
+        self._rec_C, self._count_hist, self._held_probs, self._held_counts = False, [], [], []
+        self._held_steps, self._max_held_steps, self._was_holding = 0, 0, False
+        self._k_before_release, self._free_after_hold, self._exhausted_dwell = None, 0, 0
+        self._desynced, self._empty_dwell, self._next_seg = False, 0, 1
+        self._resume_after, self._retry_cursor, self._seg_retries = None, 0, {}
+        self.k_real = 0
         self.exhausted, self.calls, self.trace = False, 0, []
         self.goal_events, self.mode, self.reach_trace, self._z, self._advances = [], 'guided', [], None, []
         self.recover_trace, self.last_event, self.select_trace = [], {}, []
@@ -236,118 +222,226 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.score_gap = self.gap.clamp(min=0.25*med_gap)
             if self.hold_probe is not None and self.goals.size(-1) == len(self.hold_probe.mean):
                 ph = self.hold_probe.prob(self.goals[:, None])
-                self.goal_hold_fwd = (ph >= self.hold_probe.threshold).tolist()
-                self.goal_hold_t = torch.tensor(self.goal_hold_fwd, device=self.goals.device, dtype=torch.float32)
-                self.seg_end = _segment_ends(self.goal_hold_fwd)
-            if self.recover:
-                self._init_recover(goal_labels)
+                gh = (ph >= self.hold_probe.threshold).tolist()
+                self.goal_hold_fwd = gh
+                self.goal_hold_t = torch.tensor(gh, device=self.goals.device, dtype=torch.float32)
+                self.seg_end = _segment_ends(gh)
+                self.segments = self._build_segments(gh)
+                self.stage_carry = [c0 for _, c0, _, _ in self.segments]
 
     # ---- failure recovery ---------------------------------------------------------------------
 
-    def _probe(self, z):
-        """(p_hold, p_contact, raw_hold, raw_contact) for latents z (n, d)."""
-        ph, pc = (p.prob(z[:, None]) for p in self.probes)
-        return ph, pc, ph >= self.probes[0].threshold, pc >= self.probes[1].threshold
+    def _build_segments(self, gh):
+        """Decompose subgoals into per-box segments [(pre_grasp, carry_start, carry_end, post_place)]."""
+        last = len(gh) - 1
+        stretches = []
+        j = 0
+        while j < len(gh):
+            if gh[j]:
+                j0 = j
+                while j + 1 < len(gh) and gh[j + 1]:
+                    j += 1
+                stretches.append((j0, j))
+            j += 1
+        if not stretches:
+            return []
+        if len(stretches) != 4 and self.count_probe is not None:
+            by_k = {}
+            for j0, j1 in stretches:
+                k = int(self.count_probe.probs(self.goals[j0:j1 + 1]).mean(0).argmax())
+                if k not in by_k or j0 > by_k.get(k - 1, (j0,))[0]:
+                    by_k[k] = (j0, j1)
+            picked = []
+            for k in range(4):
+                cand = by_k.get(k, stretches[min(k, len(stretches) - 1)])
+                if picked and cand[0] <= picked[-1][0]:
+                    cand = next((s for s in stretches if s[0] > picked[-1][0]), picked[-1])
+                if not picked or cand[0] > picked[-1][0]:
+                    picked.append(cand)
+            stretches = picked
+        return [(max(0, j0 - 1), j0, j1, min(j1 + 1, last)) for j0, j1 in stretches]
 
-    def _init_recover(self, goal_labels):
-        if goal_labels is not None:
-            h, c = (np.asarray(x).astype(bool).tolist() for x in goal_labels)
-            self.goal_label_probs = None
-        elif self.probes is not None:
-            ph, pc, h, c = self._probe(self.goals)
-            h, c = h.tolist(), c.tolist()
-            self.goal_label_probs = (ph.tolist(), pc.tolist())
-        else:
-            raise ValueError("recover_labels='oracle' needs reset(..., goal_labels=(hold, contact))")
-        if len(h) != len(self.goals):
-            raise ValueError(f'{len(h)} goal labels for {len(self.goals)} subgoals')
-        self.goal_hold, self.goal_contact = h, c
-        self.types = frame_types(h, c)
-        self.h_req = required_hold(self.types)
-        self.H = self.C = None
-        self._raw = {'H': [], 'C': []}
-        self.touched = False  # hand touched a box while g_m is in that box's segment
+    def _segment_of(self, m):
+        """Segment index s in 0..len(segments)-1 containing subgoal m."""
+        for s, (_, _, _, end) in enumerate(self.segments):
+            if m <= end:
+                return s
+        return max(0, len(self.segments) - 1)
 
-    def _debounce(self, key, raw, current):
-        hist = self._raw[key] = (self._raw[key]+[bool(raw)])[-2:]
-        if current is None:
-            return bool(raw)
-        if len(hist) == 2 and hist[0] == hist[1] != current:
-            return hist[1]
-        return current
+    def _next_box_pre_grasp(self):
+        """Pre-grasp subgoal of the next unvisited box spot (cycling across spots if all were tried)."""
+        n = len(self.segments)
+        if self._next_seg < n:
+            s = self._next_seg
+            self._next_seg += 1
+            return self.segments[s][0]
+        cur_s = self._segment_of(self.index)
+        for _ in range(n):
+            s = self._retry_cursor % n
+            self._retry_cursor += 1
+            if s != cur_s or n == 1:
+                return self.segments[s][0]
+        return self.segments[0][0]
 
     def _event(self, kind, frm, to, **extra):
         self.goal_events.append({'step': self.calls*STRIDE, 'type': kind, 'from': frm, 'to': to, **extra})
         self.last_event[kind] = self.calls
 
-    def _next_free(self, m):
-        """First subgoal after the held stretch at/after m with h_req == 0, or None."""
-        k = next((j for j in range(m, len(self.goals)) if self.h_req[j]), None)
-        if k is None:
-            return None
-        return next((j for j in range(k+1, len(self.goals)) if not self.h_req[j]), None)
+    def _recover_step(self, z):
+        """Closed-loop slip/stall detection and subgoal switching on real latent z."""
+        p_h = float(self.hold_probe.prob(z[None, None])[0])
+        p_c = float(self.contact_probe.prob(z[None, None])[0])
+        C = self._rec_C = (p_c >= self.contact_probe.threshold)
+        cp = self.count_probe.probs(z[None])[0]
+        H = bool(self._fwd_H)
+        gh = self.goal_hold_fwd
 
-    def _recover_update(self, z, truth):
-        if truth is not None:
-            raw_h, raw_c = bool(truth[0]), bool(truth[1])
-            p_h, p_c = float(raw_h), float(raw_c)
+        if H:
+            if self._fwd_rising_H:
+                self._max_held_steps = 0
+            self._count_hist = []
+            self._held_probs = (self._held_probs + [cp])[-3:]
+            k_now = self.k_real = int(torch.stack(self._held_probs).mean(0).argmax())
+            self._held_counts.append(k_now)
+            self._held_steps += 1
+            self._max_held_steps = max(self._max_held_steps, self._held_steps)
+            self._was_holding = True
+            self._free_after_hold = 0
+            self._empty_dwell = 0
+            self._exhausted_dwell = 0
+
+            self.goal_index(z)
+            if self.segments:
+                s_cur = self._segment_of(self.index)
+                self._next_seg = max(self._next_seg, s_cur + 1)
+                # Once steadily lifted for 3 agent frames (15 env steps), align tower height if desynced
+                if self._desynced and self._held_steps >= 3:
+                    self._desynced = False
+                    k_idx = min(max(k_now, 0), len(self.segments) - 1)
+                    if k_idx != s_cur:
+                        _, c0, c1, _ = self.segments[k_idx]
+                        target_m = c0 + 1 if (c1 - c0) >= 2 else c1
+                        old_m = self.index
+                        self._resume_after = ((k_idx, max(self._next_seg, k_idx + 1))
+                                              if k_idx < s_cur else None)
+                        self.index = target_m
+                        self._seg_held = True
+                        self.exhausted = False
+                        self._event('recover_sync', old_m, target_m, stage=k_now, from_seg=s_cur)
         else:
-            ph, pc, rh, rc = self._probe(z[None])
-            p_h, p_c, raw_h, raw_c = float(ph[0]), float(pc[0]), bool(rh[0]), bool(rc[0])
-        prev_h = self.H
-        self.H = H = self._debounce('H', raw_h, self.H)
-        self.C = C = self._debounce('C', raw_c, self.C)
-        rising = H and prev_h is not None and not prev_h
-        last = len(self.goals)-1
-        # 1. tau advance
-        while not self.exhausted:
-            m = self.index
-            r = float((z-self.goals[m]).square().sum()/self.gap[m])
-            if not r < self.tau:
-                break
-            if m == last:
-                self.exhausted = True
-                break
-            self._advances.append((m, round(r, 4)))
-            self.index += 1
-        # 2. box picked up while the index is still before the lift: catch up
-        if not self.exhausted and rising and not self.h_req[self.index]:
-            m = self.index
-            k = next((j for j in range(m+1, last+1) if self.h_req[j]), None)
-            if k is not None:
-                self.index = k
-                self._event('catch_up', m, k)
-        # 3. box let go after the hand touched it: leave this box's segment
-        if not self.exhausted:
-            m = self.index
-            if self.types[m] == FREE:
-                self.touched = False
-            elif H or C:
-                self.touched = True
-            elif self.touched:
-                e = self._next_free(m)
-                self._event('released', m, m if e is None else e, next=e)
-                self.touched = False
-                if e is None:
-                    self.exhausted = True
+            self._held_probs = []
+            self._count_hist = (self._count_hist + [cp])[-3:]
+            k_now = self.k_real = int(torch.stack(self._count_hist).mean(0).argmax())
+
+            if self._fwd_falling_H:
+                hc = self._held_counts[:-1] if len(self._held_counts) >= 3 else self._held_counts
+                self._k_before_release = int(np.median(hc)) if hc else k_now
+                self._free_after_hold = 0
+            self._held_counts = []
+            self._held_steps = 0
+
+            prev_m = self.index
+            self.goal_index(z)
+            if self.segments:
+                s_cur = self._segment_of(self.index)
+                if gh is not None and not gh[self.index] and self.index >= self.segments[s_cur][0]:
+                    # Redirect past already-consumed box spots once retracted out of synced layer k_sync
+                    if (self._resume_after is not None
+                            and s_cur > self._resume_after[0]
+                            and s_cur < self._resume_after[1]
+                            and self._resume_after[1] < len(self.segments)):
+                        r_seg = self._resume_after[1]
+                        target_m = self.segments[r_seg][0]
+                        old_m = self.index
+                        self._next_seg = max(self._next_seg, r_seg + 1)
+                        self._resume_after = None
+                        self._set_index_fwd(target_m)
+                        self._empty_dwell = 0
+                        self._event('recover_sync', old_m, target_m, stage=k_now, reason='resume')
+                    elif self._resume_after is None:
+                        self._next_seg = max(self._next_seg, s_cur + 1)
+
+                if self.exhausted:
+                    # Keep 16-candidate guided stabilization at g_last while a 4th box settles;
+                    # only recycle to another box if the episode is still running after settle
+                    self.exhausted = False
+                    self._exhausted_dwell = 0 if C else (self._exhausted_dwell + 1)
+                elif self._exhausted_dwell > 0:
+                    if C or self.index < len(self.goals) - 1:
+                        self._exhausted_dwell = 0
+                    else:
+                        self._exhausted_dwell += 1
+                if self._exhausted_dwell >= self.recover_settle_steps:
+                    self._exhausted_dwell = 0
+                    self._desynced = True
+                    self._resume_after = None
+                    old_m = self.index
+                    target_m = self._next_box_pre_grasp()
+                    self.index = target_m
+                    self._seg_held = False
+                    self._empty_dwell = 0
+                    self._event('recover_grasp', old_m, target_m, reason='exhausted', stage=k_now)
+
+                # Confirmed mid-way / grasp drop check while stuck on a carry subgoal:
+                # wait until BOTH not H and not C hold for recover_settle_steps (50 env steps)
+                if self._was_holding:
+                    self._free_after_hold = 0 if C else (self._free_after_hold + 1)
+                    if self._free_after_hold >= self.recover_settle_steps:
+                        held_dur = self._max_held_steps
+                        self._was_holding = False
+                        self._max_held_steps = 0
+                        self._free_after_hold = 0
+                        k_prev = self._k_before_release if self._k_before_release is not None else k_now
+                        placed_ok = (k_prev < 3) and (k_now > k_prev)
+                        if not placed_ok and gh is not None and gh[self.index]:
+                            old_m = self.index
+                            pre_s, c0, _, _ = self.segments[s_cur]
+                            # Brief slip right at lift: re-grasp the same box once before skipping it
+                            if held_dur <= 8 and old_m == c0 and pre_s < c0 and self._seg_retries.get(s_cur, 0) < 1:
+                                self._seg_retries[s_cur] = self._seg_retries.get(s_cur, 0) + 1
+                                target_m = pre_s
+                                reason = 'slip_retry'
+                            else:
+                                self._desynced = True
+                                self._resume_after = None
+                                target_m = self._next_box_pre_grasp()
+                                reason = 'drop'
+                            self.index = target_m
+                            self._seg_held = False
+                            self._empty_dwell = 0
+                            self._event('recover_grasp', old_m, target_m,
+                                        reason=reason, stage=k_now, prev_stage=k_prev)
+
+                # Empty-hand stall check (never interrupts active grasp contact C or settling 4th box)
+                if C or self.exhausted or self.index != prev_m:
+                    self._empty_dwell = 0
                 else:
-                    self.index = e
-        m = self.index
-        r = [round(float((z-self.goals[j]).square().sum()/self.gap[j]), 3) if j <= last else None for j in (m, m+1)]
-        self.recover_trace.append([self.calls*STRIDE, m, self.types[m], int(H), int(C),
-                                   round(p_h, 3), round(p_c, 3), *r])
+                    self._empty_dwell += 1
+                    if self._empty_dwell >= self.recover_stall_steps:
+                        self._desynced = True
+                        self._resume_after = None
+                        old_m = self.index
+                        target_m = self._next_box_pre_grasp()
+                        self.index = target_m
+                        self._seg_held = False
+                        self._empty_dwell = 0
+                        self._event('recover_grasp', old_m, target_m, reason='stall', stage=k_now)
+
+        self.recover_trace.append([self.calls*STRIDE, self.index, self.mode,
+                                   int(H), int(C), k_now, round(p_h, 3), round(p_c, 3)])
 
     # ---- goal index ---------------------------------------------------------------------------
 
     def _hold_prob(self, z):
-        """Differentiable holding probability for raw latents z (..., d)."""
+        """Holding probability for raw latents z (..., d)."""
         hp = self.hold_probe
         return torch.sigmoid(hp.model((z - hp.mean) / hp.std)).squeeze(-1)
 
     def _update_fwd_hold(self, z):
-        """Update debounced holding state _fwd_H from hold_probe for forward scoring."""
+        """Update debounced holding state _fwd_H from hold_probe."""
         if self.hold_probe is None or z.numel() != len(self.hold_probe.mean):
             self._fwd_rising_H = False
+            self._fwd_falling_H = False
             return
         prev = self._fwd_H
         raw = bool(self.hold_probe.prob(z[None, None])[0] >= self.hold_probe.threshold)
@@ -357,6 +451,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         elif len(hist) == 2 and hist[0] == hist[1] != self._fwd_H:
             self._fwd_H = hist[1]
         self._fwd_rising_H = bool(self._fwd_H and prev is not None and not prev)
+        self._fwd_falling_H = bool(not self._fwd_H and prev)
         if self._fwd_H:
             self._seg_held = True
 
@@ -521,11 +616,11 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.last_distance = None
             return self._sample_prior(1)[0], 'exhausted'
         blocks, pred = self._propose(self.candidates)
-        return self._choose(blocks, pred), 'guided'
+        return self._choose(blocks, pred), self.mode
 
     def _choose(self, blocks, pred):
         """Best of the candidate chunks (n, generate, action_dim) given their rollouts (or None)."""
-        if not self.guided and pred is not None:  # candidates are unguided prior samples
+        if pred is not None:
             self._log_reach(pred)
         best = 0
         if len(blocks) > 1:
@@ -625,16 +720,13 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.mode = mode
 
     @torch.no_grad()
-    def step(self, frame, truth=None):
-        """truth: (holding, contact) ground truth of the current hand state, used instead of the
-        probes when recover_labels='oracle'.
-
-        Three phases, also driven separately by the batched evaluator (vec.py), which encodes many
+    def step(self, frame):
+        """Three phases, also driven separately by the batched evaluator (vec.py), which encodes many
         agents' frames and plans their chunks in shared batches:
-          observe(z, truth) -> whether a new chunk is needed; _plan() -> (chunk, mode); act(chunk, mode)."""
+          observe(z) -> whether a new chunk is needed; _plan() -> (chunk, mode); act(chunk, mode)."""
         if self.goals is None:
             raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
-        if self.observe(self._encode(frame[None])[0], truth):
+        if self.observe(self._encode(frame[None])[0]):
             return self.act(*self._plan())
         return self.act(None, None)
 
@@ -648,7 +740,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         return other
 
     @torch.no_grad()
-    def observe(self, z, truth=None):
+    def observe(self, z):
         """Update the episode state with the latent z of the current frame. Returns True when the
         action queue is empty, i.e. a chunk must be planned before act()."""
         if self.goals is None:
@@ -658,12 +750,10 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.history = (self.history+[(z-self.z_mean)/self.z_std])[-self.policy.cfg.context:]
         self.last_z = z  # raw latent of this frame, for data logging
         self._advances, self._z = [], z
-        if self.scoring == 'forward':
+        if self.hold_probe is not None:
             self._update_fwd_hold(z)
         if self.recover:
-            if self.recover_labels == 'oracle' and truth is None:
-                raise ValueError("recover_labels='oracle' needs step(frame, truth=(holding, contact))")
-            self._recover_update(z, truth if self.recover_labels == 'oracle' else None)
+            self._recover_step(z)
         else:
             self.goal_index(z)
         return not self.queue
@@ -681,138 +771,3 @@ class GoalPlanningAgent(LatentPolicyAgent):
         block = self.queue.pop(0)
         self.executed.append(torch.from_numpy((block.reshape(-1)-self.a_mean)/self.a_std).to(self.device))
         return block
-
-
-class GuidedGoalAgent(GoalPlanningAgent):
-    """Base for agents that use differentiable world-model scoring to guide action generation.
-
-    Disables parameter gradients on the frozen policy and world model,
-    and provides a differentiable rollout + goal-distance loss for subclasses.
-    """
-
-    guided = True
-
-    def __init__(self, policy_path, device='cuda', **kwargs):
-        super().__init__(policy_path, device, **kwargs)
-        for p in self.policy.parameters():
-            p.requires_grad_(False)
-        for p in self.encoder.parameters():
-            p.requires_grad_(False)
-
-    def _differentiable_rollout(self, emb, act_emb, steps):
-        """World-model rollout that preserves the computation graph (no @torch.no_grad)."""
-        ctx = self.encoder.cfg.context
-        hist = emb
-        for h in range(steps):
-            window = hist[:, -ctx:]
-            first = hist.size(1) - window.size(1)
-            pred = self.encoder.predict(window, act_emb[:, first:first + window.size(1)])[:, -1:]
-            hist = torch.cat([hist, pred], 1)
-        return hist[:, emb.size(1):]
-
-    def _goal_loss(self, actions, n):
-        """Differentiable goal distance from normalised action blocks (B, H, action_dim)."""
-        past = self.executed[len(self.executed) - len(self.frames) + 1:] if len(self.frames) > 1 else []
-        if past:
-            past_t = torch.stack(past)[None].expand(n, -1, -1)
-            acts = torch.cat([past_t, actions], 1)
-        else:
-            acts = actions
-        with self._autocast():
-            act_emb = self.encoder.action_encoder(acts)
-            frames_t = torch.stack(self.frames)[None].expand(n, -1, -1)
-            pred = self._differentiable_rollout(frames_t, act_emb, self.generate)
-        return self._score_pred(pred.float()).sum()
-
-    def _ode_step(self, x, t_tensor, z_ctx, dt):
-        """Single Euler step of the rectified-flow ODE (checkpointable)."""
-        with self._autocast():
-            v = self.policy(z_ctx, x, t_tensor)
-        return x + dt * v.float()
-
-
-class DPSGoalAgent(GuidedGoalAgent):
-    """Goal planner using Diffusion Posterior Sampling (DPS) guidance.
-
-    At each ODE denoising step (when t <= guide_start), computes the Tweedie
-    denoised estimate a_hat = x_t - t * v, scores it via the world model, and
-    uses the normalised gradient to steer sampling toward goal-reaching actions.
-    Optionally runs multiple guided candidates and picks the best.
-    """
-
-    def __init__(self, policy_path, device='cuda', candidates=4, tau=.25,
-                 guide_alpha=0.1, guide_start=0.5, scoring='endpoint', **kwargs):
-        super().__init__(policy_path, device, candidates=candidates, tau=tau, scoring=scoring, **kwargs)
-        self.guide_alpha = guide_alpha
-        self.guide_start = guide_start
-
-    def _propose(self, n):
-        z_ctx = self._policy_context(n)
-        h = self.generate
-        x = torch.randn(n, h, self.policy.cfg.action_dim, device=self.device, generator=self.generator)
-        for s in range(self.n_steps):
-            t_now = 1.0 - s / self.n_steps
-            t_next = 1.0 - (s + 1) / self.n_steps
-            t_tensor = torch.full((n, h), t_now, device=self.device)
-            with self._autocast():
-                v = self.policy(z_ctx, x, t_tensor).float()
-            if t_now <= self.guide_start:
-                a_hat = (x - t_now * v).detach().requires_grad_(True)
-                with torch.enable_grad():
-                    loss = self._goal_loss(a_hat, n)
-                    loss.backward()
-                grad = a_hat.grad
-                grad_norm = grad.flatten(1).norm(dim=1, keepdim=True).unsqueeze(-1).clamp(min=1e-8)
-                grad = grad / grad_norm
-                step = 1.0 / self.n_steps
-                x = x + (t_next - t_now) * v - self.guide_alpha * step * grad
-            else:
-                x = x + (t_next - t_now) * v
-        return x, (self._predict(x) if n > 1 else None)
-
-
-class NoiseOptGoalAgent(GuidedGoalAgent):
-    """Goal planner using noise-space trajectory optimisation.
-
-    Treats the deterministic rectified-flow ODE as a differentiable map
-    G: a^T -> a^0 and optimises the initial noise a^T with Adam.  L2
-    regularisation keeps a^T near the N(0,I) prior, constraining the
-    generated actions to remain within the policy's support.
-    """
-    # TODO: failure recovery (recover=True) is not validated for noise-opt; evaluate.py rejects
-    # nopt-recover / nopt-fwd-recover for now.
-
-    def __init__(self, policy_path, device='cuda', candidates=4, tau=.25,
-                 opt_steps=5, opt_lr=0.01, opt_lam=0.01, scoring='endpoint', **kwargs):
-        super().__init__(policy_path, device, candidates=candidates, tau=tau, scoring=scoring, **kwargs)
-        self.opt_steps = opt_steps
-        self.opt_lr = opt_lr
-        self.opt_lam = opt_lam
-
-    def _propose(self, n):
-        z_ctx = self._policy_context(n)
-        h = self.generate
-        a_T_init = torch.randn(n, h, self.policy.cfg.action_dim, device=self.device, generator=self.generator)
-        with torch.enable_grad():
-            a_T = a_T_init.clone().requires_grad_(True)
-            opt = torch.optim.Adam([a_T], lr=self.opt_lr)
-            for _ in range(self.opt_steps):
-                opt.zero_grad()
-                x = a_T
-                for s in range(self.n_steps):
-                    t_now = 1.0 - s / self.n_steps
-                    t_next = 1.0 - (s + 1) / self.n_steps
-                    t_tensor = torch.full((n, h), t_now, device=self.device)
-                    x = self._ode_step(x, t_tensor, z_ctx, t_next - t_now)
-                loss = self._goal_loss(x, n) + self.opt_lam * a_T.square().sum()
-                loss.backward()
-                opt.step()
-        x = a_T.detach()
-        for s in range(self.n_steps):
-            t_now = 1.0 - s / self.n_steps
-            t_next = 1.0 - (s + 1) / self.n_steps
-            t_tensor = torch.full((n, h), t_now, device=self.device)
-            with self._autocast():
-                v = self.policy(z_ctx, x, t_tensor).float()
-            x = x + (t_next - t_now) * v
-        return x, (self._predict(x) if n > 1 else None)
