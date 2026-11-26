@@ -108,18 +108,21 @@ def plan_batch(agents, size):
     """Plan a chunk for every agent (all of one class/config, all needing a plan).
 
     size: max number of agents (fixed batch = size * candidates). Returns [(chunk, mode)]."""
+    from assignment.training.planning.agent import POLICY_MODES
     out = [None]*len(agents)
     a0 = agents[0]
     c = a0.candidates
-    # pure-policy agents (no subgoal left): one unguided sample each
-    done = [i for i, a in enumerate(agents) if a.recover and a.exhausted]
+    # pure-policy agents (policy_place or exhausted): one unguided sample each
+    done = [i for i, a in enumerate(agents)
+            if a.recover and (a._plan_mode in POLICY_MODES or a.exhausted)]
     if done:
         sub = [agents[i] for i in done]
         x = _integrate_prior(a0, _noise(sub, 1, (a0.generate, a0.policy.cfg.action_dim), a0.device),
                              _context(sub, 1), size)
         for k, i in enumerate(done):
             agents[i].last_distance = None
-            out[i] = (x[k], 'exhausted')
+            pm = agents[i]._plan_mode
+            out[i] = (x[k], pm if pm in POLICY_MODES else 'exhausted')
     # planning agents, grouped by context length (only differs in an episode's first frames)
     groups = defaultdict(list)
     for i, a in enumerate(agents):
@@ -132,5 +135,5 @@ def plan_batch(agents, size):
         pred = _predict(sub, c, blocks, size*c) if c > 1 else None
         for k, i in enumerate(idx):
             out[i] = (agents[i]._choose(blocks[k*c:(k+1)*c], None if pred is None else pred[k*c:(k+1)*c]),
-                      agents[i].mode)
+                      'guided')
     return out

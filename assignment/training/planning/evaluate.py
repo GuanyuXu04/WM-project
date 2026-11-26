@@ -164,10 +164,11 @@ def goal_panel(agent, goal_frames):
         gh_tag = 'HOLD' if (agent.goal_hold_fwd and agent.goal_hold_fwd[idx]) else 'FREE'
         label = f'{gh_tag} H{h_flag}C{c_flag} k={k_val}'
         if agent.mode == 'exhausted':
-            color, label = (150, 60, 200), 'DONE (policy)'
+            color, label = (150, 60, 200), f'EXHAUSTED-POLICY H{h_flag}C{c_flag} k={k_val}'
             panel = (panel * .45).astype(np.uint8)
-        elif agent.mode == 'recover_grasp':
-            color, label = (220, 60, 40), f'RECOVER-GRASP H{h_flag}C{c_flag} k={k_val}'
+        elif agent.mode == 'policy_place':
+            color, label = (40, 200, 90), f'POLICY-PLACE H{h_flag}C{c_flag} k={k_val}'
+            panel = (panel * .65).astype(np.uint8)
         else:
             for ev, col, lab in EVENT_STYLE:
                 k = agent.last_event.get(ev)
