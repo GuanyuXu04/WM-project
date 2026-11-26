@@ -36,7 +36,7 @@ RECOVER_BASES = ('goal', 'goal-fwd')
 KINDS = ('df',) + BASE_GOAL_KINDS + tuple(f'{b}-recover' for b in RECOVER_BASES)
 DEFAULT_PROBES = (PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt',
                   PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt')
-DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count-mlp-c1.pt'
+DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count5-mlp-c1.pt'
 SWITCH_TYPES = ('advance', 'skip', 'catch_up', 'recover_grasp', 'recover_sync', 'policy_on')
 
 
@@ -618,6 +618,7 @@ def build_agent_config(args):
         config['probe_count'] = str(args.probe_count)
         config['recover_settle_steps'] = args.recover_settle_steps
         config['recover_stall_steps'] = args.recover_stall_steps
+        config['recover_place_steps'] = args.recover_place_steps
     elif base.endswith('-fwd'):
         config['probe_holding'] = str(args.probe_holding)
     if is_goal_kind(args.kind) and (args.stage_drop or args.stage_gain or args.stage_log):
@@ -764,6 +765,8 @@ def main():
                    help='-recover: consecutive empty/out-of-contact frames after H: 1->0 before verifying drop')
     p.add_argument('--recover-stall-steps', type=int, default=80,
                    help='-recover: empty/out-of-contact frames at unchanged subgoal before switching box')
+    p.add_argument('--recover-place-steps', type=int, default=60,
+                   help='-recover: max frames in policy_place before timeout recovery to next box')
     p.add_argument('--stage-drop', type=float, default=0.,
                    help='goal kinds: penalty, in gaps of the active subgoal, per unit of imagined stage loss (drop)')
     p.add_argument('--stage-gain', type=float, default=0.,

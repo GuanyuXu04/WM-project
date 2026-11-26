@@ -74,22 +74,25 @@ class LatentPolicyAgent:
 
 # Plan modes recorded in GoalPlanningAgent.trace (one entry per replanning step).
 #   guided       : 16-candidate world-model planning towards the active subgoal g_m
-#   policy_place : (-recover) pure policy carries & places a lifted box after stage desync
-#   exhausted    : (-recover) all scripted box spots visited -> pure policy for remaining loose boxes
+#   policy_place : (-recover) 16-candidate world-model-screened policy placement from carry_end
+#   exhausted    : (-recover) all scripted box spots visited -> 16-candidate policy for loose boxes
 MODES = ('guided', 'policy_place', 'exhausted')
 POLICY_MODES = ('policy_place', 'exhausted')
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_HOLDING_PROBE = PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt'
 DEFAULT_CONTACT_PROBE = PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt'
-DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count-mlp-c1.pt'
+DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count5-mlp-c1.pt'
+FALLBACK_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count-mlp-c1.pt'
 
 
-def _segment_ends(goal_hold):
+def _segment_ends(goal_hold, include_post=True):
     """For each subgoal m, the last subgoal index belonging to the current box's segment.
 
-    A box's segment runs through its contiguous held stretch (goal_hold == True) plus the first
-    release/post-place frame right after that stretch (where the box settles on the stack).
+    With include_post=True (default goal-fwd), a box's segment runs through its contiguous held
+    stretch (goal_hold == True) plus the first release/post-place frame right after that stretch.
+    With include_post=False (recover=True), guided planning stops at carry_end so cautious placement
+    between carry_end and post_place is handled by 16-candidate policy_place without premature release.
     """
     n = len(goal_hold)
     ends = [n - 1] * n
@@ -101,7 +104,7 @@ def _segment_ends(goal_hold):
             j_end = j_hold
             while j_end + 1 < n and goal_hold[j_end + 1]:
                 j_end += 1
-            ends[m] = min(j_end + 1, n - 1)
+            ends[m] = min(j_end + (1 if include_post else 0), n - 1)
     return ends
 
 
@@ -116,21 +119,17 @@ class GoalPlanningAgent(LatentPolicyAgent):
          latents (and the action blocks executed between them) to predict latents z_hat.
       4. Execute the first `execute` blocks of the lowest-cost candidate chunk.
 
-    Closed-loop slip/stall recovery with policy-guided placement (recover=True):
-      Leaves normal goal-fwd 100% untouched until probes (holding H, contact C, stack-count k)
-      confirm a box failure:
-        1. Drop after lift: H was True, then (not H and not C) holds for `recover_settle_steps`
-           frames with k_now <= k_before.
-        2. Repeated grasp slip: two consecutive multi-finger contact attempts (C True >=2 frames
-           followed by 6 frames of not H and not C) fail to lift the box at pre_s.
-        3. Empty-hand stall: (not H and not C) at an unchanged subgoal for `recover_stall_steps`
-           frames (or after settling at the final subgoal).
-      Once desynced:
-        * Empty hand (H=0): uses untouched boxes' [pre_s, carry_start_s] subgoals to grasp & lift
-          (or switches to 'exhausted' pure policy once all 4 initial box spots were consumed).
-        * Box lifted (H=1 for >=2 frames): switches to 'policy_place' so the visual policy carries
-          and places the box onto the real tower regardless of 55mm/85mm box height or table layout,
-          then advances to the next untouched pre_s once released.
+    Closed-loop slip/stall recovery + cautious 16-candidate placement (recover=True):
+      * Each untouched box segment uses unmodified forward-scoring subgoals [pre_s .. carry_end_s]
+        to grasp, lift, and transport the box over the tower. If a slip, drop, or stall occurs on
+        the active box, only that box's remaining subgoals are abandoned (_desynced=True) while
+        all subsequent untouched box segments remain active up to their carry_end.
+      * Between carry_end and the next box's pre_grasp (regardless of whether an earlier failure
+        occurred), 'policy_place' takes over with 16-candidate world-model rollouts scored by
+        sustained stack-count gain + anti-collapse/anti-drop penalties, advancing once settled
+        (with anti-deadlock guards on hover stall and post-release contact sticking).
+      * Once all 4 scripted box segments are visited, 'exhausted' uses 16-candidate world-model
+        rollouts to grasp loose boxes safely without hitting the tower and stack them.
     """
 
     scoring = 'endpoint'
@@ -139,13 +138,14 @@ class GoalPlanningAgent(LatentPolicyAgent):
     count_probe = None
     fwd_horizon_start, fwd_bonus, fwd_hold_weight = 2, 0.05, 1.5
     recover = False
-    recover_settle_steps, recover_stall_steps, recover_max_slips = 10, 80, 2
+    recover_settle_steps, recover_stall_steps, recover_place_steps, recover_max_slips = 10, 80, 60, 2
 
     def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, scoring='endpoint',
                  recover=False, probe_holding=None, probe_contact=None,
                  stage_drop=0., stage_gain=0., stage_gamma=1., probe_count=None,
                  fwd_horizon_start=2, fwd_bonus=0.05, fwd_hold_weight=1.5,
-                 recover_settle_steps=10, recover_stall_steps=80, recover_max_slips=2, **kwargs):
+                 recover_settle_steps=10, recover_stall_steps=80, recover_place_steps=60,
+                 recover_max_slips=2, **kwargs):
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
         self.scoring = scoring
@@ -153,6 +153,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.recover = recover
         self.recover_settle_steps = recover_settle_steps
         self.recover_stall_steps = recover_stall_steps
+        self.recover_place_steps = recover_place_steps
         self.recover_max_slips = recover_max_slips
         # Stage-aware selection (see _stage_terms). probe_count alone (weights 0) only logs unless recover=True.
         self.stage_drop, self.stage_gain, self.stage_gamma = stage_drop, stage_gain, stage_gamma
@@ -185,7 +186,10 @@ class GoalPlanningAgent(LatentPolicyAgent):
             from assignment.training.planning.count_probe import CountProbe
             from assignment.training.planning.probe import HoldingProbe
             cp_path = Path(probe_contact) if probe_contact else DEFAULT_CONTACT_PROBE
-            kp_path = Path(probe_count) if probe_count else DEFAULT_COUNT_PROBE
+            if probe_count:
+                kp_path = Path(probe_count)
+            else:
+                kp_path = DEFAULT_COUNT_PROBE if DEFAULT_COUNT_PROBE.exists() else FALLBACK_COUNT_PROBE
             if not cp_path.exists():
                 raise FileNotFoundError(f'recover=True requires contact probe at {cp_path}')
             if not kp_path.exists():
@@ -212,8 +216,11 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self._raw_c, self._rec_C = [], None
         self._count_hist, self._held_probs, self._held_counts = [], [], []
         self._held_steps, self._was_holding = 0, False
-        self._k_before_release, self._free_after_hold, self._exhausted_dwell = None, 0, 0
-        self._desynced, self._suspect_rolloff, self._empty_dwell, self._next_seg = False, False, 0, 1
+        self._k_before_release, self._k_before_place = None, None
+        self._free_after_hold, self._guided_unheld_steps, self._exhausted_dwell = 0, 0, 0
+        self._pp_steps, self._pp_unheld_steps = 0, 0
+        self._carry_dwell, self._c1_best_ratio, self._c1_no_improve = 0, float('inf'), 0
+        self._desynced, self._empty_dwell, self._next_seg = False, 0, 1
         self._grasp_seg, self._contact_run, self._post_contact_free, self._grasp_slips = 0, 0, 0, 0
         self.k_real = 0
         self.exhausted, self.calls, self.trace = False, 0, []
@@ -231,7 +238,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
                 gh = (ph >= self.hold_probe.threshold).tolist()
                 self.goal_hold_fwd = gh
                 self.goal_hold_t = torch.tensor(gh, device=self.goals.device, dtype=torch.float32)
-                self.seg_end = _segment_ends(gh)
+                self.seg_end = _segment_ends(gh, include_post=not self.recover)
                 self.segments = self._build_segments(gh)
                 self.stage_carry = [c0 for _, c0, _, _ in self.segments]
 
@@ -282,9 +289,15 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self._empty_dwell = 0
 
     def _switch_to_next_box(self, reason, **extra):
-        """Advance to the next untouched box's pre_grasp subgoal, or pure policy if all spots were used."""
+        """Advance to the next untouched box's pre_grasp subgoal, or 16-cand policy if all spots were used."""
         old_m = self.index
         s = max(self._next_seg, self._segment_of(old_m) + 1)
+        self._carry_dwell = 0
+        self._c1_best_ratio = float('inf')
+        self._c1_no_improve = 0
+        self._pp_steps = 0
+        self._pp_unheld_steps = 0
+        self._k_before_place = None
         if s < len(self.segments):
             self._next_seg = s + 1
             target_m = self.segments[s][0]
@@ -299,12 +312,23 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self._reset_grasp_watch(self._grasp_seg)
             self._event('recover_grasp', old_m, old_m, reason=f'{reason}_exhausted', **extra)
 
+    def _enter_policy_place(self, k_now, s_cur, reason='policy_place'):
+        """Hand placement from carry_end over to 16-candidate world-model-screened policy_place."""
+        hc = self._held_counts[:-1] if len(self._held_counts) >= 3 else self._held_counts
+        self._k_before_place = int(np.median(hc)) if hc else k_now
+        self._plan_mode = 'policy_place'
+        self._pp_steps = 0
+        self._pp_unheld_steps = 0
+        self._free_after_hold = 0
+        self._event('recover_sync', self.index, self.index,
+                    reason=reason, stage=k_now, from_seg=s_cur)
+
     def _event(self, kind, frm, to, **extra):
         self.goal_events.append({'step': self.calls*STRIDE, 'type': kind, 'from': frm, 'to': to, **extra})
         self.last_event[kind] = self.calls
 
     def _recover_step(self, z):
-        """Closed-loop slip/stall detection with subgoal grasp + pure-policy placement."""
+        """Closed-loop slip/stall recovery + carry_end -> 16-candidate cautious placement handoff."""
         p_h = float(self.hold_probe.prob(z[None, None])[0])
         p_c = float(self.contact_probe.prob(z[None, None])[0])
         raw_c = bool(p_c >= self.contact_probe.threshold)
@@ -317,35 +341,71 @@ class GoalPlanningAgent(LatentPolicyAgent):
         cp = self.count_probe.probs(z[None])[0]
         H = bool(self._fwd_H)
         gh = self.goal_hold_fwd
+        max_k = self.count_probe.classes - 1
+        unheld_limit = max(24, 2 * self.recover_settle_steps)
 
-        # 1. Pure-policy terminal fallback: all 4 scripted box spots were already consumed
+        # 1. All 4 scripted box spots were already visited: 16-candidate screened policy for loose boxes
         if self._plan_mode == 'exhausted':
-            k_now = self.k_real = int(cp.argmax())
-            self.recover_trace.append([self.calls*STRIDE, self.index, self._plan_mode,
-                                       int(H), int(C), k_now, round(p_h, 3), round(p_c, 3)])
-            return
-
-        # 2. Policy-guided placement mode: carry & place the lifted box visually without subgoal mismatch
-        if self._plan_mode == 'policy_place':
             if H:
                 self._count_hist = []
                 self._held_probs = (self._held_probs + [cp])[-3:]
                 k_now = self.k_real = int(torch.stack(self._held_probs).mean(0).argmax())
-                self._free_after_hold = 0
             else:
                 self._held_probs = []
                 self._count_hist = (self._count_hist + [cp])[-3:]
                 k_now = self.k_real = int(torch.stack(self._count_hist).mean(0).argmax())
-                self._free_after_hold = 0 if C else (self._free_after_hold + 1)
-                if self._free_after_hold >= self.recover_settle_steps:
-                    self._was_holding = False
-                    self._free_after_hold = 0
-                    self._switch_to_next_box('after_policy_place', stage=k_now)
             self.recover_trace.append([self.calls*STRIDE, self.index, self._plan_mode,
                                        int(H), int(C), k_now, round(p_h, 3), round(p_c, 3)])
             return
 
-        # 3. Subgoal-guided mode ('guided')
+        # 2. Cautious 16-candidate policy placement mode (between carry_end and next box's pre_grasp)
+        if self._plan_mode == 'policy_place':
+            self._pp_steps += 1
+            if H:
+                self._count_hist = []
+                self._held_probs = (self._held_probs + [cp])[-3:]
+                k_now = self.k_real = int(torch.stack(self._held_probs).mean(0).argmax())
+                self._held_counts.append(k_now)
+                self._free_after_hold = 0
+                self._pp_unheld_steps = 0
+                if self._k_before_place is None:
+                    self._k_before_place = k_now
+                # Anti-deadlock guard: prevent indefinite mid-air hover with H=True
+                if self._pp_steps >= self.recover_place_steps:
+                    self._was_holding = False
+                    self._held_counts = []
+                    self._held_steps = 0
+                    self._desynced = True
+                    self._switch_to_next_box('policy_place_timeout', stage=k_now)
+            else:
+                if self._fwd_falling_H and self._k_before_place is None and self._held_counts:
+                    hc = self._held_counts[:-1] if len(self._held_counts) >= 3 else self._held_counts
+                    self._k_before_place = int(np.median(hc))
+                self._held_probs = []
+                self._held_counts = []
+                self._held_steps = 0
+                self._count_hist = (self._count_hist + [cp])[-3:]
+                k_now = self.k_real = int(torch.stack(self._count_hist).mean(0).argmax())
+                self._pp_unheld_steps += 1
+                self._free_after_hold = 0 if C else (self._free_after_hold + 1)
+                # Exit once settled hands-free, or via anti-deadlock guards (C=True sticking / timeout)
+                if (self._free_after_hold >= self.recover_settle_steps
+                        or self._pp_unheld_steps >= unheld_limit
+                        or self._pp_steps >= self.recover_place_steps):
+                    self._was_holding = False
+                    self._free_after_hold = 0
+                    self._pp_unheld_steps = 0
+                    k_prev = self._k_before_place if self._k_before_place is not None else k_now
+                    placed_ok = (k_prev < max_k) and (k_now > k_prev)
+                    if not placed_ok:
+                        self._desynced = True
+                    self._switch_to_next_box('after_policy_place' if placed_ok else 'policy_place_drop',
+                                             stage=k_now, prev_stage=k_prev)
+            self.recover_trace.append([self.calls*STRIDE, self.index, self._plan_mode,
+                                       int(H), int(C), k_now, round(p_h, 3), round(p_c, 3)])
+            return
+
+        # 3. Subgoal-guided mode ('guided': grasp & carry up to carry_end)
         if H:
             self._count_hist = []
             self._held_probs = (self._held_probs + [cp])[-3:]
@@ -354,25 +414,46 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self._held_steps += 1
             self._was_holding = True
             self._free_after_hold = 0
+            self._guided_unheld_steps = 0
             self._exhausted_dwell = 0
             self._reset_grasp_watch(self._grasp_seg)
 
+            prev_m = self.index
             self.goal_index(z)
+            if self.index != prev_m:
+                self._carry_dwell = 0
+                self._c1_best_ratio = float('inf')
+                self._c1_no_improve = 0
+            else:
+                self._carry_dwell += 1
+
             if self.segments:
                 s_cur = self._segment_of(self.index)
-                _, c0_cur, _, _ = self.segments[s_cur]
+                _, c0_cur, c1_cur, _ = self.segments[s_cur]
                 self._next_seg = max(self._next_seg, s_cur + 1)
-                if self._held_steps >= 3 and not self._desynced and self._suspect_rolloff:
-                    if k_now < s_cur:
-                        self._desynced = True
-                    self._suspect_rolloff = False
-                # Hand off to policy_place only after carry_start has lifted the box clear of the table
-                if self._desynced and (self._held_steps >= 6
-                                       or (self._held_steps >= 3 and self.index > c0_cur)):
-                    self._plan_mode = 'policy_place'
-                    self._free_after_hold = 0
-                    self._event('recover_sync', self.index, self.index,
-                                reason='policy_place', stage=k_now, from_seg=s_cur)
+                # Keep intermediate carry progression moving even if tower offset keeps ratio >= tau
+                if c0_cur <= self.index < c1_cur:
+                    m = self.index
+                    d_cur = float((z - self.goals[m]).square().sum())
+                    d_nxt = float((z - self.goals[m + 1]).square().sum())
+                    if (self._carry_dwell >= 6 and d_nxt < d_cur) or self._carry_dwell >= 16:
+                        self._event('skip', m, m + 1, reason='carry_progress')
+                        self._set_index_fwd(m + 1)
+                        self._carry_dwell = 0
+                        self._c1_best_ratio = float('inf')
+                        self._c1_no_improve = 0
+                # Once carry_end has brought the box over the tower, hand placement over to policy_place
+                if self.index >= c1_cur and self._held_steps >= 2:
+                    r_c1 = float((z - self.goals[c1_cur]).square().sum() / self.gap[c1_cur])
+                    if r_c1 < self._c1_best_ratio * 0.98:
+                        self._c1_best_ratio = r_c1
+                        self._c1_no_improve = 0
+                    else:
+                        self._c1_no_improve += 1
+                    if (r_c1 < self.tau
+                            or (self._carry_dwell >= 8 and self._c1_no_improve >= 3)
+                            or self._carry_dwell >= 16):
+                        self._enter_policy_place(k_now, s_cur)
         else:
             self._held_probs = []
             self._count_hist = (self._count_hist + [cp])[-3:]
@@ -382,8 +463,12 @@ class GoalPlanningAgent(LatentPolicyAgent):
                 hc = self._held_counts[:-1] if len(self._held_counts) >= 3 else self._held_counts
                 self._k_before_release = int(np.median(hc)) if hc else k_now
                 self._free_after_hold = 0
+                self._guided_unheld_steps = 0
             self._held_counts = []
             self._held_steps = 0
+            self._carry_dwell = 0
+            self._c1_best_ratio = float('inf')
+            self._c1_no_improve = 0
 
             prev_m = self.index
             self.goal_index(z)
@@ -407,22 +492,22 @@ class GoalPlanningAgent(LatentPolicyAgent):
                     self._desynced = True
                     self._switch_to_next_box('exhausted', stage=k_now)
 
-                # Condition 1: Box was lifted (H=True), then released without increasing stack count
+                # Condition 1: Box was lifted (H=True), then lost during lift/transport before policy_place
                 if self._plan_mode == 'guided' and self._was_holding:
+                    self._guided_unheld_steps += 1
                     self._free_after_hold = 0 if C else (self._free_after_hold + 1)
-                    if self._free_after_hold >= self.recover_settle_steps:
+                    if (self._free_after_hold >= self.recover_settle_steps
+                            or self._guided_unheld_steps >= unheld_limit):
                         self._was_holding = False
                         self._free_after_hold = 0
+                        self._guided_unheld_steps = 0
                         k_prev = self._k_before_release if self._k_before_release is not None else k_now
-                        placed_ok = (k_prev < 3) and (k_now > k_prev)
+                        placed_ok = (k_prev < max_k) and (k_now > k_prev)
                         if not placed_ok:
-                            if gh is not None and gh[self.index]:
-                                self._desynced = True
-                                self._switch_to_next_box('drop', stage=k_now, prev_stage=k_prev)
-                            else:
-                                self._suspect_rolloff = True
+                            self._desynced = True
+                            self._switch_to_next_box('drop', stage=k_now, prev_stage=k_prev)
                         else:
-                            self._suspect_rolloff = False
+                            self._switch_to_next_box('placed_early', stage=k_now, prev_stage=k_prev)
 
                 # Condition 2: Repeated grasp-contact slips on the table without achieving lift
                 if self._plan_mode == 'guided' and not self._was_holding:
@@ -461,6 +546,11 @@ class GoalPlanningAgent(LatentPolicyAgent):
         """Holding probability for raw latents z (..., d)."""
         hp = self.hold_probe
         return torch.sigmoid(hp.model((z - hp.mean) / hp.std)).squeeze(-1)
+
+    def _contact_prob(self, z):
+        """Multi-finger contact probability for raw latents z (..., d)."""
+        cp = self.contact_probe
+        return torch.sigmoid(cp.model((z - cp.mean) / cp.std)).squeeze(-1)
 
     def _update_fwd_hold(self, z):
         """Update debounced holding state _fwd_H from hold_probe."""
@@ -635,14 +725,58 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.calls*STRIDE, m, round(float((self._z-G[m]).square().sum()/gap[m]), 4),
             rj.get(m-1), rj[m], rj.get(m+1), round(float(d[0, k]/gap[m]), 4), int(d[:, k].argmin())])
 
+    def _score_policy(self, pred):
+        """16-candidate world-model cost (lower is better) for policy_place and exhausted modes."""
+        n, h_len, _ = pred.shape
+        c_probs = self.count_probe.probs(pred)  # (n, H, C)
+        ek = (c_probs * self.count_probe.levels).sum(-1)  # (n, H)
+        ek0 = self.count_probe.expected(self._z[None]).expand(n, 1)  # (n, 1)
+        K = torch.cat([ek0, ek], dim=1)  # (n, H+1)
+        k_run_max = K.cummax(1).values
+        k_fut_max = K.flip(1).cummax(1).values.flip(1)
+        collapse_dd = (k_run_max - k_fut_max)[:, 1:].clamp(min=0).amax(1)  # (n,)
+
+        p_h = self._hold_prob(pred)  # (n, H)
+        p_c = self._contact_prob(pred) if self.contact_probe is not None else torch.zeros_like(p_h)
+        max_k = self.count_probe.classes - 1
+
+        if bool(self._fwd_H):
+            p_h0 = self._hold_prob(self._z[None]).expand(n, 1)
+            S = torch.cat([2 * ek0 + p_h0, 2 * ek + p_h], dim=1)  # (n, H+1)
+            s_run_max = S.cummax(1).values
+            s_fut_max = S.flip(1).cummax(1).values.flip(1)
+            s_fut_min = S.flip(1).cummin(1).values.flip(1)
+            w_dd = (0.92 ** torch.arange(h_len, device=pred.device, dtype=pred.dtype))[None, :]
+            stage_dd = ((s_run_max - s_fut_max)[:, 1:].clamp(min=0) * w_dd).amax(1)
+            sustained_gain = (s_fut_min[:, 1:].amax(1) - S[:, 0]).clamp(min=0)
+
+            k_base = (self._k_before_place
+                      if (self._plan_mode == 'policy_place' and self._k_before_place is not None)
+                      else self.k_real)
+            k_target = min(int(k_base) + 1, max_k)
+            p_up = c_probs[:, :, k_target:].sum(-1)  # (n, H): P(count >= k_target)
+            p_up_sustained = p_up.flip(1).cummin(1).values.flip(1)
+            early_stable_place = p_up_sustained.mean(1)
+            tail_up = p_up[:, -min(4, h_len):].mean(1)
+            return (4.0 * collapse_dd + 2.0 * stage_dd
+                    - 2.5 * sustained_gain - 1.5 * early_stable_place - 0.25 * tail_up)
+
+        # Post-release settle in policy_place or completed 4-box stack: retract fingers cleanly
+        if self._plan_mode == 'policy_place' or self.k_real >= max_k:
+            tail_ek = ek[:, -min(4, h_len):].mean(1)
+            return 4.0 * collapse_dd - 1.5 * tail_ek + 1.0 * p_c.mean(1) + 1.0 * p_h.mean(1)
+
+        # Empty-hand exhausted (< max_k boxes): protect existing tower + grasp loose box earliest
+        p_h_sustained = p_h.flip(1).cummin(1).values.flip(1)
+        return 4.0 * collapse_dd - 2.0 * p_h_sustained.mean(1) - 0.5 * p_h.amax(1) - 0.15 * p_c.amax(1)
+
     def _plan(self):
         """Choose one chunk (generate, action_dim) of normalised actions; returns (chunk, mode)."""
-        mode = self._plan_mode if self.recover else ('exhausted' if (self.recover and self.exhausted) else 'guided')
-        if self.recover and (mode in POLICY_MODES or self.exhausted):
-            self.last_distance = None
-            return self._sample_prior(1)[0], (mode if mode in POLICY_MODES else 'exhausted')
+        mode = self._plan_mode if self.recover else 'guided'
+        if self.recover and self.exhausted and mode not in POLICY_MODES:
+            mode = 'exhausted'
         blocks, pred = self._propose(self.candidates)
-        return self._choose(blocks, pred), 'guided'
+        return self._choose(blocks, pred), mode
 
     def _choose(self, blocks, pred):
         """Best of the candidate chunks (n, generate, action_dim) given their rollouts (or None)."""
@@ -650,12 +784,16 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self._log_reach(pred)
         best = 0
         if len(blocks) > 1:
-            score = self._score_pred(pred)
-            stage = self._stage_terms(pred) if self.stage_probes is not None else None
-            if stage is not None and (self.stage_drop or self.stage_gain):
-                # penalties in units of the active subgoal's gap: dropping a box (drawdown 1) costs
-                # stage_drop gaps of squared latent distance, one stage of progress earns stage_gain gaps
-                score = score+self.gap[self.index]*(self.stage_drop*stage[0]-self.stage_gain*stage[1])
+            stage = None
+            if self.recover and (self._plan_mode in POLICY_MODES or self.exhausted):
+                score = self._score_policy(pred)
+            else:
+                score = self._score_pred(pred)
+                stage = self._stage_terms(pred) if self.stage_probes is not None else None
+                if stage is not None and (self.stage_drop or self.stage_gain):
+                    # penalties in units of the active subgoal's gap: dropping a box (drawdown 1) costs
+                    # stage_drop gaps of squared latent distance, one stage of progress earns stage_gain gaps
+                    score = score+self.gap[self.index]*(self.stage_drop*stage[0]-self.stage_gain*stage[1])
             self.last_distance = score
             best = int(score.argmin())
             self._log_select(pred, best, stage)

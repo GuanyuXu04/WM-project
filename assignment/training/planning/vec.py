@@ -112,28 +112,20 @@ def plan_batch(agents, size):
     out = [None]*len(agents)
     a0 = agents[0]
     c = a0.candidates
-    # pure-policy agents (policy_place or exhausted): one unguided sample each
-    done = [i for i, a in enumerate(agents)
-            if a.recover and (a._plan_mode in POLICY_MODES or a.exhausted)]
-    if done:
-        sub = [agents[i] for i in done]
-        x = _integrate_prior(a0, _noise(sub, 1, (a0.generate, a0.policy.cfg.action_dim), a0.device),
-                             _context(sub, 1), size)
-        for k, i in enumerate(done):
-            agents[i].last_distance = None
-            pm = agents[i]._plan_mode
-            out[i] = (x[k], pm if pm in POLICY_MODES else 'exhausted')
-    # planning agents, grouped by context length (only differs in an episode's first frames)
+    # All modes ('guided', 'policy_place', 'exhausted') sample `c` candidates and score via world-model rollout,
+    # grouped only by context length (which differs only in an episode's first frames).
     groups = defaultdict(list)
     for i, a in enumerate(agents):
-        if out[i] is None:
-            groups[len(a.frames)].append(i)
+        groups[len(a.frames)].append(i)
     for idx in groups.values():
         sub = [agents[i] for i in idx]
         blocks = _integrate_prior(a0, _noise(sub, c, (a0.generate, a0.policy.cfg.action_dim), a0.device),
                                   _context(sub, c), size*c)
         pred = _predict(sub, c, blocks, size*c) if c > 1 else None
         for k, i in enumerate(idx):
-            out[i] = (agents[i]._choose(blocks[k*c:(k+1)*c], None if pred is None else pred[k*c:(k+1)*c]),
-                      'guided')
+            ag = agents[i]
+            mode = ag._plan_mode if ag.recover else 'guided'
+            if ag.recover and ag.exhausted and mode not in POLICY_MODES:
+                mode = 'exhausted'
+            out[i] = (ag._choose(blocks[k*c:(k+1)*c], None if pred is None else pred[k*c:(k+1)*c]), mode)
     return out
