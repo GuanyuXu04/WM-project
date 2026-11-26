@@ -107,6 +107,29 @@ def required_hold(types):
     return [t in (CARRY, PLACE) for t in types]
 
 
+DEFAULT_HOLDING_PROBE = Path(__file__).resolve().parents[3] / 'checkpoints/probe/holding-mlp-c1.pt'
+
+
+def _segment_ends(goal_hold):
+    """For each subgoal m, the last subgoal index belonging to the current box's segment.
+
+    A box's segment runs through its contiguous held stretch (goal_hold == True) plus the first
+    release/post-place frame right after that stretch (where the box settles on the stack).
+    """
+    n = len(goal_hold)
+    ends = [n - 1] * n
+    for m in range(n):
+        j_hold = next((j for j in range(m, n) if goal_hold[j]), None)
+        if j_hold is None:
+            ends[m] = n - 1
+        else:
+            j_end = j_hold
+            while j_end + 1 < n and goal_hold[j_end + 1]:
+                j_end += 1
+            ends[m] = min(j_end + 1, n - 1)
+    return ends
+
+
 class GoalPlanningAgent(LatentPolicyAgent):
     """Test-time planner that scores candidate policy chunks with the latent world model.
 
@@ -145,14 +168,19 @@ class GoalPlanningAgent(LatentPolicyAgent):
     """
 
     guided = False  # True when _propose steers samples towards the goal (DPS, noise-opt)
+    scoring = 'endpoint'
+    hold_probe = None
+    fwd_horizon_start, fwd_bonus, fwd_hold_weight = 2, 0.05, 1.5
     recover, recover_labels, probes = False, 'probe', None  # failure recovery off by default
 
     def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, scoring='endpoint',
                  recover=False, recover_labels='probe', probe_holding=None, probe_contact=None,
-                 stage_drop=0., stage_gain=0., stage_gamma=1., probe_count=None, **kwargs):
+                 stage_drop=0., stage_gain=0., stage_gamma=1., probe_count=None,
+                 fwd_horizon_start=2, fwd_bonus=0.05, fwd_hold_weight=1.5, **kwargs):
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
         self.scoring = scoring
+        self.fwd_horizon_start, self.fwd_bonus, self.fwd_hold_weight = fwd_horizon_start, fwd_bonus, fwd_hold_weight
         # Stage-aware selection (see _stage_terms). probe_count alone (weights 0) only logs.
         self.stage_drop, self.stage_gain, self.stage_gamma = stage_drop, stage_gain, stage_gamma
         self.stage_probes = None
@@ -173,6 +201,20 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.probes = (HoldingProbe(probe_holding, device), HoldingProbe(probe_contact, device))
         elif recover and recover_labels != 'oracle':
             raise ValueError(f"recover_labels must be 'probe' or 'oracle', got {recover_labels!r}")
+        self.hold_probe = None
+        if scoring == 'forward':
+            if self.probes is not None:
+                self.hold_probe = self.probes[0]
+            elif self.stage_probes is not None:
+                self.hold_probe = self.stage_probes[0]
+            else:
+                hp_path = Path(probe_holding) if probe_holding else DEFAULT_HOLDING_PROBE
+                if hp_path.exists():
+                    from assignment.training.planning.probe import HoldingProbe
+                    self.hold_probe = HoldingProbe(hp_path, device)
+            if self.hold_probe is not None:
+                for p in self.hold_probe.model.parameters():
+                    p.requires_grad_(False)
         self.goals = None
 
     def reset(self, goal_frames=None, init_frame=None, seed=None, goal_labels=None):
@@ -180,7 +222,9 @@ class GoalPlanningAgent(LatentPolicyAgent):
             raise ValueError('init_frame is required with goal_frames')
         super().reset(seed)
         self.frames, self.executed, self.index = [], [], 0
-        self.last_distance = self.goals = self.gap = None
+        self.last_distance = self.goals = self.gap = self.score_gap = None
+        self.goal_hold_fwd = self.goal_hold_t = self.seg_end = self._fwd_H = None
+        self._fwd_raw_h, self._fwd_rising_H, self._seg_held = [], False, False
         self.exhausted, self.calls, self.trace = False, 0, []
         self.goal_events, self.mode, self.reach_trace, self._z, self._advances = [], 'guided', [], None, []
         self.recover_trace, self.last_event, self.select_trace = [], {}, []
@@ -188,6 +232,13 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.goals = self._encode(np.asarray(goal_frames))
             prev = torch.cat([self._encode(np.asarray(init_frame)[None]), self.goals[:-1]])
             self.gap = (self.goals-prev).square().sum(-1)
+            med_gap = self.gap.median().clamp(min=1e-6)
+            self.score_gap = self.gap.clamp(min=0.25*med_gap)
+            if self.hold_probe is not None and self.goals.size(-1) == len(self.hold_probe.mean):
+                ph = self.hold_probe.prob(self.goals[:, None])
+                self.goal_hold_fwd = (ph >= self.hold_probe.threshold).tolist()
+                self.goal_hold_t = torch.tensor(self.goal_hold_fwd, device=self.goals.device, dtype=torch.float32)
+                self.seg_end = _segment_ends(self.goal_hold_fwd)
             if self.recover:
                 self._init_recover(goal_labels)
 
@@ -288,7 +339,77 @@ class GoalPlanningAgent(LatentPolicyAgent):
 
     # ---- goal index ---------------------------------------------------------------------------
 
+    def _hold_prob(self, z):
+        """Differentiable holding probability for raw latents z (..., d)."""
+        hp = self.hold_probe
+        return torch.sigmoid(hp.model((z - hp.mean) / hp.std)).squeeze(-1)
+
+    def _update_fwd_hold(self, z):
+        """Update debounced holding state _fwd_H from hold_probe for forward scoring."""
+        if self.hold_probe is None or z.numel() != len(self.hold_probe.mean):
+            self._fwd_rising_H = False
+            return
+        prev = self._fwd_H
+        raw = bool(self.hold_probe.prob(z[None, None])[0] >= self.hold_probe.threshold)
+        hist = self._fwd_raw_h = (self._fwd_raw_h + [raw])[-2:]
+        if self._fwd_H is None:
+            self._fwd_H = raw
+        elif len(hist) == 2 and hist[0] == hist[1] != self._fwd_H:
+            self._fwd_H = hist[1]
+        self._fwd_rising_H = bool(self._fwd_H and prev is not None and not prev)
+        if self._fwd_H:
+            self._seg_held = True
+
+    def _set_index_fwd(self, new_index):
+        old_end = self.seg_end[self.index]
+        self.index = new_index
+        if self.seg_end[new_index] > old_end:
+            self._seg_held = bool(self._fwd_H)
+
+    def _can_advance_to(self, m, nxt, H):
+        """Hand-state transition guard from subgoal m to nxt = m + 1."""
+        gh = self.goal_hold_fwd
+        # Do not enter a carry subgoal without a box in hand (keeps pre-grasp approach frame active)
+        if gh[nxt] and not H:
+            return False
+        # Do not leave the last carry subgoal onto post-place empty-hand frame while still holding
+        if gh[m] and not gh[nxt] and H:
+            return False
+        # Do not leave a carry subgoal while empty-handed unless a box was held in this segment (just placed)
+        if gh[m] and not H and not self._seg_held:
+            return False
+        return True
+
     def goal_index(self, z):
+        if self.scoring == 'forward' and self.goal_hold_fwd is not None:
+            gh, last = self.goal_hold_fwd, len(self.goals) - 1
+            H = bool(self._fwd_H)
+            # Pre-lift catch-up: ONLY on a rising edge of H (a box was just picked up)
+            if self._fwd_rising_H and not gh[self.index]:
+                end = self.seg_end[self.index]
+                k = next((j for j in range(self.index + 1, end + 1) if gh[j]), None)
+                if k is not None:
+                    self._event('catch_up', self.index, k)
+                    self._set_index_fwd(k)
+            ratio = lambda j: float((z - self.goals[j]).square().sum() / self.gap[j])
+            while self.index < last:
+                m = self.index
+                end = self.seg_end[m]
+                r_m = ratio(m)
+                if r_m < self.tau and self._can_advance_to(m, m + 1, H):
+                    self._advances.append((m, round(r_m, 4)))
+                    self._set_index_fwd(m + 1)
+                    continue
+                # Allow 1-step skip within the active box segment when g_m's ball was bypassed
+                if m + 1 <= end and ratio(m + 1) < self.tau and self._can_advance_to(m, m + 1, H):
+                    self._event('skip', m, m + 1, ratio=round(r_m, 4), ratio_next=round(ratio(m + 1), 4))
+                    self._set_index_fwd(m + 1)
+                    continue
+                break
+            if self.index == last and (not gh[last] or H) and ratio(last) < self.tau:
+                self.exhausted = True
+            return self.index
+
         while self.index < len(self.goals)-1:
             d = (z-self.goals[self.index]).square().sum()
             if not d < self.tau*self.gap[self.index]:
@@ -330,12 +451,42 @@ class GoalPlanningAgent(LatentPolicyAgent):
                                         self.encoder.action_encoder(acts), self.generate)
         return pred.float()
 
+    def _forward_window(self):
+        """Active subgoal indices (at most 2, segment-bounded & hand-state consistent) for forward scoring."""
+        m = self.index
+        last = len(self.goals) - 1
+        if self.goal_hold_fwd is None or self.seg_end is None:
+            w = [m, min(m + 1, last)] if m < last else [m]
+        else:
+            gh = self.goal_hold_fwd
+            end = self.seg_end[m]
+            w = [m, m + 1] if m + 1 <= end else [m]
+            if self._fwd_H is not None and len(w) == 2:
+                if self._fwd_H:
+                    # Box in hand: drop pre-lift empty-hand frame if the next frame is carry
+                    if not gh[w[0]] and gh[w[1]]:
+                        w = [w[1]]
+                else:
+                    # Empty hand: allow targeting the first carry frame to drive grasp+lift,
+                    # and allow retracting to post-place frame right after holding at the tower,
+                    # but never look past a carry frame while no box has been carried/placed
+                    if gh[w[0]] and not (self._seg_held and not gh[w[1]]):
+                        w = [w[0]]
+        return torch.tensor(w, device=self.goals.device, dtype=torch.long)
+
     def _score_pred(self, pred):
         """Distance of predicted latents (n, H, d) to the active subgoal (lower is better)."""
         if self.scoring == 'forward':
-            remaining = self.goals[self.index:]
-            d = (pred[:, :, None]-remaining[None, None]).square().sum(-1)
-            return d.min(dim=2).values.min(dim=1).values
+            idx = self._forward_window()
+            h0 = min(self.fwd_horizon_start, pred.size(1) - 1)
+            pred_h = pred[:, h0:]
+            gap = self.score_gap[idx] if self.score_gap is not None else self.gap[idx]
+            d = (pred_h[:, :, None] - self.goals[idx][None, None]).square().sum(-1) / gap
+            if self.hold_probe is not None and self.goal_hold_t is not None and self.fwd_hold_weight:
+                p_h = self._hold_prob(pred_h)  # (n, H_slice)
+                d = d + self.fwd_hold_weight * (p_h[:, :, None] - self.goal_hold_t[idx][None, None]).square()
+            bonus = self.fwd_bonus * (idx - self.index).to(d.dtype)
+            return (d.amin(dim=1) - bonus).amin(dim=1)
         return (pred[:, -1]-self.goals[self.index]).square().sum(-1)
 
     def _propose(self, n):
@@ -431,15 +582,25 @@ class GoalPlanningAgent(LatentPolicyAgent):
         m, G, gap = self.index, self.goals[self.index:], self.gap[self.index:]
         d = (pred[:, :, None]-G[None, None]).square().sum(-1)/gap  # (n, H, J) gap-normalised
         dmin = d.amin(dim=1)  # (n, J) min over horizon
-        ds = d[best]
-        flat = int(ds.argmin())
-        h_star, j_off = divmod(flat, ds.size(1))
+        if self.scoring == 'forward':
+            idx = self._forward_window() - m
+            h0 = min(self.fwd_horizon_start, pred.size(1) - 1)
+            ds_win = d[best, h0:][:, idx]
+            flat = int(ds_win.argmin())
+            h_rel, k_win = divmod(flat, ds_win.size(1))
+            h_star, j_off = h0 + h_rel, int(idx[k_win])
+            ratio_star = round(float(ds_win.reshape(-1)[flat]), 4)
+        else:
+            ds = d[best]
+            flat = int(ds.argmin())
+            h_star, j_off = divmod(flat, ds.size(1))
+            ratio_star = round(float(ds.view(-1)[flat]), 4)
         motion = (pred-self._z).square().sum(-1).amax(dim=1)/self.gap[m]  # (n,)
         reached = dmin < self.tau  # (n, J)
         offs = torch.arange(reached.size(1), device=reached.device)
         furthest = torch.where(reached, offs, torch.full_like(offs, -1)).amax(dim=1)  # (n,)
         row = [
-            self.calls*STRIDE, m, j_off, h_star, round(float(ds.view(-1)[flat]), 4),
+            self.calls*STRIDE, m, j_off, h_star, ratio_star,
             round(float(motion[best]), 4), round(float(motion.median()), 4),
             round(float((motion < motion[best]).float().mean()), 3),
             int(furthest[best]), int(furthest.max())]
@@ -497,6 +658,8 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.history = (self.history+[(z-self.z_mean)/self.z_std])[-self.policy.cfg.context:]
         self.last_z = z  # raw latent of this frame, for data logging
         self._advances, self._z = [], z
+        if self.scoring == 'forward':
+            self._update_fwd_hold(z)
         if self.recover:
             if self.recover_labels == 'oracle' and truth is None:
                 raise ValueError("recover_labels='oracle' needs step(frame, truth=(holding, contact))")

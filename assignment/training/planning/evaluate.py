@@ -626,6 +626,8 @@ def build_agent_config(args):
             config['probe_contact'] = str(args.probe_contact)
         else:
             config['goal_labels'] = str(args.goal_labels)
+    elif base.endswith('-fwd'):
+        config['probe_holding'] = str(args.probe_holding)
     if is_goal_kind(args.kind) and (args.stage_drop or args.stage_gain or args.stage_log):
         config['probe_holding'] = str(args.probe_holding)
         config['probe_count'] = str(args.probe_count)
