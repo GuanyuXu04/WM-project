@@ -137,6 +137,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
     contact_probe = None
     count_probe = None
     fwd_horizon_start, fwd_bonus, fwd_hold_weight = 2, 0.05, 1.5
+    act_perp_clip, act_prog_cap = 0.75, 0.35
     recover = False
     recover_settle_steps, recover_stall_steps, recover_place_steps, recover_max_slips = 10, 80, 60, 2
 
@@ -144,12 +145,14 @@ class GoalPlanningAgent(LatentPolicyAgent):
                  recover=False, probe_holding=None, probe_contact=None,
                  stage_drop=0., stage_gain=0., stage_gamma=1., probe_count=None,
                  fwd_horizon_start=2, fwd_bonus=0.05, fwd_hold_weight=1.5,
+                 act_perp_clip=0.75, act_prog_cap=0.35,
                  recover_settle_steps=10, recover_stall_steps=80, recover_place_steps=60,
                  recover_max_slips=2, **kwargs):
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
         self.scoring = scoring
         self.fwd_horizon_start, self.fwd_bonus, self.fwd_hold_weight = fwd_horizon_start, fwd_bonus, fwd_hold_weight
+        self.act_perp_clip, self.act_prog_cap = act_perp_clip, act_prog_cap
         self.recover = recover
         self.recover_settle_steps = recover_settle_steps
         self.recover_stall_steps = recover_stall_steps
@@ -172,7 +175,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.stage_probes = (HoldingProbe(probe_holding, device), CountProbe(probe_count, device))
 
         self.hold_probe = self.stage_probes[0] if self.stage_probes is not None else None
-        if self.hold_probe is None and (scoring == 'forward' or recover):
+        if self.hold_probe is None and (scoring in ('forward', 'action') or recover):
             hp_path = Path(probe_holding) if probe_holding else DEFAULT_HOLDING_PROBE
             if recover and not hp_path.exists():
                 raise FileNotFoundError(f'recover=True requires holding probe at {hp_path}')
@@ -209,7 +212,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
             raise ValueError('init_frame is required with goal_frames')
         super().reset(seed)
         self.frames, self.executed, self.index = [], [], 0
-        self.last_distance = self.goals = self.gap = self.score_gap = None
+        self.last_distance = self.goals = self.gap = self.score_gap = self.goal_delta = self.goal_dir = None
         self.goal_hold_fwd = self.goal_hold_t = self.seg_end = self._fwd_H = None
         self.segments, self.stage_carry = [], []
         self._fwd_raw_h, self._fwd_rising_H, self._fwd_falling_H, self._seg_held = [], False, False, False
@@ -230,7 +233,10 @@ class GoalPlanningAgent(LatentPolicyAgent):
         if goal_frames is not None:
             self.goals = self._encode(np.asarray(goal_frames))
             prev = torch.cat([self._encode(np.asarray(init_frame)[None]), self.goals[:-1]])
-            self.gap = (self.goals-prev).square().sum(-1)
+            delta = self.goals - prev
+            self.goal_delta = delta
+            self.gap = delta.square().sum(-1)
+            self.goal_dir = delta / self.gap.clamp(min=1e-12).sqrt().unsqueeze(-1)
             med_gap = self.gap.median().clamp(min=1e-6)
             self.score_gap = self.gap.clamp(min=0.25*med_gap)
             if self.hold_probe is not None and self.goals.size(-1) == len(self.hold_probe.mean):
@@ -591,7 +597,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         return True
 
     def goal_index(self, z):
-        if self.scoring == 'forward' and self.goal_hold_fwd is not None:
+        if self.scoring in ('forward', 'action') and self.goal_hold_fwd is not None:
             gh, last = self.goal_hold_fwd, len(self.goals) - 1
             H = bool(self._fwd_H)
             # Pre-lift catch-up: ONLY on a rising edge of H (a box was just picked up)
@@ -686,15 +692,48 @@ class GoalPlanningAgent(LatentPolicyAgent):
 
     def _score_pred(self, pred):
         """Distance of predicted latents (n, H, d) to the active subgoal (lower is better)."""
-        if self.scoring == 'forward':
+        if self.scoring in ('forward', 'action'):
             idx = self._forward_window()
             h0 = min(self.fwd_horizon_start, pred.size(1) - 1)
             pred_h = pred[:, h0:]
             gap = self.score_gap[idx] if self.score_gap is not None else self.gap[idx]
-            d = (pred_h[:, :, None] - self.goals[idx][None, None]).square().sum(-1) / gap
-            if self.hold_probe is not None and self.goal_hold_t is not None and self.fwd_hold_weight:
+            goals_w = self.goals[idx]
+            d = (pred_h[:, :, None] - goals_w[None, None]).square().sum(-1) / gap
+            if self.scoring == 'action' and self.act_perp_clip > 0:
+                u = self.goal_dir[idx]  # (W, d)
+                e0 = self._z[None] - goals_w  # (W, d)
+                e0_perp = e0 - (e0 * u).sum(-1, keepdim=True) * u  # (W, d)
+                e0_perp_norm = e0_perp.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+                clip_scale = (self.act_perp_clip * gap.sqrt().unsqueeze(-1) / e0_perp_norm).clamp(max=1.0)
+                # Excess transverse offset beyond clean curvature radius (on current interval j == m):
+                # subtracting 2 <dz_perp, beta_perp> removes clutter steering bias without altering baseline ||z_t - g_j||^2.
+                cur_mask = (idx == self.index).unsqueeze(-1)
+                beta_perp = torch.where(cur_mask, e0_perp * (1.0 - clip_scale), torch.zeros_like(e0_perp))
+                dz = pred_h - self._z[None, None]  # (n, H_slice, d)
+                dz_perp = dz[:, :, None] - (dz[:, :, None] * u[None, None]).sum(-1, keepdim=True) * u[None, None]
+                d = d - 2.0 * (dz_perp * beta_perp[None, None]).sum(-1) / gap
+            use_hold = self.hold_probe is not None and self.goal_hold_t is not None and bool(self.fwd_hold_weight)
+            if use_hold:
                 p_h = self._hold_prob(pred_h)  # (n, H_slice)
-                d = d + self.fwd_hold_weight * (p_h[:, :, None] - self.goal_hold_t[idx][None, None]).square()
+                gh_w = self.goal_hold_t[idx]
+                if self.scoring == 'action':
+                    nxt = (idx + 1).clamp(max=len(self.goal_hold_t) - 1)
+                    sust = (gh_w > 0.5) & ((idx > self.index) | (self.goal_hold_t[nxt] > 0.5))
+                    p_h_sust = p_h.flip(1).cummin(1).values.flip(1)
+                    p_eff = torch.where(sust[None, None], p_h_sust[:, :, None], p_h[:, :, None])
+                    d = d + self.fwd_hold_weight * (p_eff - gh_w[None, None]).square()
+                else:
+                    d = d + self.fwd_hold_weight * (p_h[:, :, None] - gh_w[None, None]).square()
+            if self.scoring == 'action' and self.act_prog_cap > 0 and len(idx) > 1 and use_hold:
+                gh0, gh1 = bool(self.goal_hold_t[idx[0]] > 0.5), bool(self.goal_hold_t[idx[1]] > 0.5)
+                if gh0 != gh1:
+                    p_h0 = self._hold_prob(self._z[None])[0]
+                    v0 = (self._z[None] - goals_w).square().sum(-1) / gap
+                    v0 = v0 + self.fwd_hold_weight * (p_h0 - self.goal_hold_t[idx]).square()
+                    r_m = (self._z - self.goals[self.index]).square().sum() / self.gap[self.index].clamp(min=1e-12)
+                    tau_gate = 0.08 if gh0 else max(self.tau, 1e-6)
+                    psi = (1.0 - r_m / tau_gate).clamp(0.0, 1.0)
+                    d = d - psi * v0.clamp(max=self.act_prog_cap)[None, None]
             bonus = self.fwd_bonus * (idx - self.index).to(d.dtype)
             return (d.amin(dim=1) - bonus).amin(dim=1)
         return (pred[:, -1]-self.goals[self.index]).square().sum(-1)
@@ -841,7 +880,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         m, G, gap = self.index, self.goals[self.index:], self.gap[self.index:]
         d = (pred[:, :, None]-G[None, None]).square().sum(-1)/gap  # (n, H, J) gap-normalised
         dmin = d.amin(dim=1)  # (n, J) min over horizon
-        if self.scoring == 'forward':
+        if self.scoring in ('forward', 'action'):
             idx = self._forward_window() - m
             h0 = min(self.fwd_horizon_start, pred.size(1) - 1)
             ds_win = d[best, h0:][:, idx]

@@ -31,8 +31,8 @@ DEFAULT_GOALS = PROJECT_ROOT / 'checkpoints/stack-baseline/goals-every80.npz'
 # variation is handled statistically (see compare.py).
 
 # Base planners and their failure-recovery variants (<base>-recover, see GoalPlanningAgent).
-BASE_GOAL_KINDS = ('goal', 'goal-fwd')
-RECOVER_BASES = ('goal', 'goal-fwd')
+BASE_GOAL_KINDS = ('goal', 'goal-fwd', 'act', 'goal-act')
+RECOVER_BASES = ('goal', 'goal-fwd', 'act', 'goal-act')
 KINDS = ('df',) + BASE_GOAL_KINDS + tuple(f'{b}-recover' for b in RECOVER_BASES)
 DEFAULT_PROBES = (PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt',
                   PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt')
@@ -120,7 +120,12 @@ def make_agent(kind, checkpoint, world_model, config):
         if base == 'df':
             _worker[key] = LatentPolicyAgent(checkpoint, 'cuda', **kwargs)
         elif base in BASE_GOAL_KINDS:
-            kwargs['scoring'] = 'forward' if base.endswith('-fwd') else 'endpoint'
+            if base in ('act', 'goal-act'):
+                kwargs['scoring'] = 'action'
+            elif base.endswith('-fwd'):
+                kwargs['scoring'] = 'forward'
+            else:
+                kwargs['scoring'] = 'endpoint'
             if recover:
                 kwargs['recover'] = True
             _worker[key] = GoalPlanningAgent(checkpoint, 'cuda', **kwargs)
@@ -619,8 +624,11 @@ def build_agent_config(args):
         config['recover_settle_steps'] = args.recover_settle_steps
         config['recover_stall_steps'] = args.recover_stall_steps
         config['recover_place_steps'] = args.recover_place_steps
-    elif base.endswith('-fwd'):
+    elif base in ('goal-fwd', 'act', 'goal-act'):
         config['probe_holding'] = str(args.probe_holding)
+    if base in ('act', 'goal-act'):
+        config['act_perp_clip'] = args.act_perp_clip
+        config['act_prog_cap'] = args.act_prog_cap
     if is_goal_kind(args.kind) and (args.stage_drop or args.stage_gain or args.stage_log):
         config['probe_holding'] = str(args.probe_holding)
         config['probe_count'] = str(args.probe_count)
@@ -757,7 +765,11 @@ def main():
     p.add_argument('--generate', type=int, default=None, help='Blocks to generate per candidate (default: policy horizon)')
     p.add_argument('--n-steps', type=int, default=10, help='Diffusion sampling steps')
     p.add_argument('--tau', type=float, default=0.25, help='Goal advancement threshold (goal kinds)')
-    p.add_argument('--probe-holding', type=Path, default=DEFAULT_PROBES[0], help='holding probe (-fwd and -recover)')
+    p.add_argument('--act-perp-clip', type=float, default=0.75,
+                   help='act kind: saturation radius kappa (in sqrt(gap)) on transverse state offset e0_perp')
+    p.add_argument('--act-prog-cap', type=float, default=0.35,
+                   help='act kind: cap on relative potential baseline reduction when near active subgoal')
+    p.add_argument('--probe-holding', type=Path, default=DEFAULT_PROBES[0], help='holding probe (-fwd, act, and -recover)')
     p.add_argument('--probe-contact', type=Path, default=DEFAULT_PROBES[1], help='contact probe (-recover)')
     p.add_argument('--probe-count', type=Path, default=DEFAULT_COUNT_PROBE,
                    help='stack-count probe (count_probe.py) for -recover and stage-aware selection')
@@ -805,7 +817,7 @@ def main():
         p.error(f'--goals path does not exist: {args.goals}')
     if args.engine == 'vec':
         base = parse_kind(args.kind)[0]
-        if base not in ('goal', 'goal-fwd'):
+        if base not in BASE_GOAL_KINDS:
             p.error(f'--engine vec does not support --kind {args.kind}; use --engine proc')
         if args.save_latents:
             p.error('--save-latents needs --engine proc')
