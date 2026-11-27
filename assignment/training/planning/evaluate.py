@@ -31,13 +31,16 @@ DEFAULT_GOALS = PROJECT_ROOT / 'checkpoints/stack-baseline/goals-every80.npz'
 # variation is handled statistically (see compare.py).
 
 # Base planners and their failure-recovery variants (<base>-recover, see GoalPlanningAgent).
-BASE_GOAL_KINDS = ('goal', 'goal-fwd', 'act', 'goal-act')
+BASE_GOAL_KINDS = ('goal', 'goal-fwd', 'act', 'goal-act', 'rrst-fwd')
 RECOVER_BASES = ('goal', 'goal-fwd', 'act', 'goal-act')
 KINDS = ('df',) + BASE_GOAL_KINDS + tuple(f'{b}-recover' for b in RECOVER_BASES)
 DEFAULT_PROBES = (PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt',
                   PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt')
 DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count5-mlp-c1.pt'
-SWITCH_TYPES = ('advance', 'skip', 'catch_up', 'recover_grasp', 'recover_sync', 'policy_on')
+DEFAULT_RRST_UPDATER = PROJECT_ROOT / 'checkpoints/rrst/updater/model.pt'
+DEFAULT_RRST_DECODER = PROJECT_ROOT / 'checkpoints/rrst/decoder/model.pt'
+SWITCH_TYPES = ('advance', 'skip', 'catch_up', 'recover_grasp', 'recover_sync', 'policy_on',
+                'rrst_regress', 'rrst_sync')
 
 
 def parse_kind(kind):
@@ -120,7 +123,10 @@ def make_agent(kind, checkpoint, world_model, config):
         if base == 'df':
             _worker[key] = LatentPolicyAgent(checkpoint, 'cuda', **kwargs)
         elif base in BASE_GOAL_KINDS:
-            if base in ('act', 'goal-act'):
+            if base == 'rrst-fwd':
+                kwargs['scoring'] = 'forward'
+                kwargs['rrst'] = True
+            elif base in ('act', 'goal-act'):
                 kwargs['scoring'] = 'action'
             elif base.endswith('-fwd'):
                 kwargs['scoring'] = 'forward'
@@ -149,6 +155,8 @@ def scene_goal_frames(path, seed):
 # Video annotation of the active-subgoal panel.
 FLASH = 4  # frames a recovery event stays highlighted
 EVENT_STYLE = (  # (event, border colour, label), highest priority first
+    ('rrst_regress', (235, 130, 40), 'RRST-REGRESS'),
+    ('rrst_sync', (40, 210, 180), 'RRST-SYNC'),
     ('recover_sync', (40, 200, 90), 'SYNC'),
     ('recover_grasp', (220, 60, 40), 'RECOVER'),
     ('catch_up', (40, 110, 230), 'CATCH-UP'),
@@ -156,13 +164,28 @@ EVENT_STYLE = (  # (event, border colour, label), highest priority first
 
 
 def goal_panel(agent, goal_frames):
-    """Active subgoal image annotated with 'm=<index>/<last>' and, for -recover planners, the active
-    mode, probe state H/C/k, and the latest switch event (coloured border)."""
+    """Active subgoal image annotated with 'm=<index>/<last>' and, for rrst-fwd / -recover planners,
+    decoded live subgoal (when rrst_dec is loaded), probe state H/C/k, and switch highlights."""
     from PIL import Image, ImageDraw
     idx = min(agent.index, len(goal_frames) - 1)
-    panel = goal_frames[idx].copy()
+    if getattr(agent, 'rrst', False) and getattr(agent, 'rrst_dec', None) is not None:
+        panel = agent.rrst_dec.decode_uint8(agent.goals[idx]).copy()
+    else:
+        panel = goal_frames[idx].copy()
     color, label = None, ''
-    if getattr(agent, 'recover', False):
+    if getattr(agent, 'rrst', False):
+        h_flag = int(bool(agent._fwd_H))
+        c_flag = int(bool(agent._rec_C))
+        k_val = getattr(agent, 'k_real', 0)
+        gh_tag = 'HOLD' if (agent.goal_hold_fwd and agent.goal_hold_fwd[idx]) else 'FREE'
+        sh = getattr(agent, 'rrst_shift_ratio', 0.0)
+        label = f'RRST {gh_tag} H{h_flag}C{c_flag} k={k_val} dG={sh:.2f}'
+        for ev, col, lab in EVENT_STYLE:
+            k = agent.last_event.get(ev)
+            if k is not None and agent.calls - 1 - k < FLASH:
+                color, label = col, f'{label} {lab}'
+                break
+    elif getattr(agent, 'recover', False):
         h_flag = int(bool(agent._fwd_H))
         c_flag = int(bool(agent._rec_C))
         k_val = getattr(agent, 'k_real', 0)
@@ -367,6 +390,10 @@ def agent_info(agent, kind, n_goals, found, total_steps):
             stage_carry=agent.stage_carry,
             # [step, m, mode, H, C, k_real, p_hold, p_contact] per agent frame
             recover_trace=agent.recover_trace)
+    if getattr(agent, 'rrst', False):
+        goal_info.update(
+            # [step, m, H, C, k_tower, shift_ratio, gate] per agent frame
+            rrst_trace=agent.rrst_trace)
     return goal_info
 
 
@@ -624,6 +651,14 @@ def build_agent_config(args):
         config['recover_settle_steps'] = args.recover_settle_steps
         config['recover_stall_steps'] = args.recover_stall_steps
         config['recover_place_steps'] = args.recover_place_steps
+    elif base == 'rrst-fwd':
+        config['probe_holding'] = str(args.probe_holding)
+        config['probe_contact'] = str(args.probe_contact)
+        config['probe_count'] = str(args.probe_count)
+        config['rrst_updater'] = str(args.rrst_updater)
+        if args.rrst_decoder is not None:
+            config['rrst_decoder'] = str(args.rrst_decoder)
+        config['rrst_alpha'] = args.rrst_alpha
     elif base in ('goal-fwd', 'act', 'goal-act'):
         config['probe_holding'] = str(args.probe_holding)
     if base in ('act', 'goal-act'):
@@ -769,10 +804,16 @@ def main():
                    help='act kind: saturation radius kappa (in sqrt(gap)) on transverse state offset e0_perp')
     p.add_argument('--act-prog-cap', type=float, default=0.35,
                    help='act kind: cap on relative potential baseline reduction when near active subgoal')
-    p.add_argument('--probe-holding', type=Path, default=DEFAULT_PROBES[0], help='holding probe (-fwd, act, and -recover)')
-    p.add_argument('--probe-contact', type=Path, default=DEFAULT_PROBES[1], help='contact probe (-recover)')
+    p.add_argument('--probe-holding', type=Path, default=DEFAULT_PROBES[0], help='holding probe (-fwd, act, rrst-fwd, and -recover)')
+    p.add_argument('--probe-contact', type=Path, default=DEFAULT_PROBES[1], help='contact probe (rrst-fwd and -recover)')
     p.add_argument('--probe-count', type=Path, default=DEFAULT_COUNT_PROBE,
-                   help='stack-count probe (count_probe.py) for -recover and stage-aware selection')
+                   help='stack-count probe (count_probe.py) for rrst-fwd, -recover, and stage-aware selection')
+    p.add_argument('--rrst-updater', type=Path, default=DEFAULT_RRST_UPDATER,
+                   help='rrst-fwd: checkpoint path of trained RRSTUpdater (GRU_theta + Delta_theta)')
+    p.add_argument('--rrst-decoder', type=Path, default=DEFAULT_RRST_DECODER,
+                   help='rrst-fwd: optional LatentRGBDecoder checkpoint for decoding modified subgoals in videos')
+    p.add_argument('--rrst-alpha', type=float, default=1.0,
+                   help='rrst-fwd: scale factor on predicted latent subgoal residual (1.0 = full RRST update)')
     p.add_argument('--recover-settle-steps', type=int, default=10,
                    help='-recover: consecutive empty/out-of-contact frames after H: 1->0 before verifying drop')
     p.add_argument('--recover-stall-steps', type=int, default=80,

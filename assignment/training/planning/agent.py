@@ -84,6 +84,8 @@ DEFAULT_HOLDING_PROBE = PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt'
 DEFAULT_CONTACT_PROBE = PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt'
 DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count5-mlp-c1.pt'
 FALLBACK_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count-mlp-c1.pt'
+DEFAULT_RRST_UPDATER = PROJECT_ROOT / 'checkpoints/rrst/updater/model.pt'
+DEFAULT_RRST_DECODER = PROJECT_ROOT / 'checkpoints/rrst/decoder/model.pt'
 
 
 def _segment_ends(goal_hold, include_post=True):
@@ -139,10 +141,15 @@ class GoalPlanningAgent(LatentPolicyAgent):
     fwd_horizon_start, fwd_bonus, fwd_hold_weight = 2, 0.05, 1.5
     act_perp_clip, act_prog_cap = 0.75, 0.35
     recover = False
+    rrst = False
+    rrst_net = None
+    rrst_dec = None
+    rrst_alpha = 1.0
     recover_settle_steps, recover_stall_steps, recover_place_steps, recover_max_slips = 10, 80, 60, 2
 
     def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, scoring='endpoint',
-                 recover=False, probe_holding=None, probe_contact=None,
+                 recover=False, rrst=False, rrst_updater=None, rrst_decoder=None, rrst_alpha=1.0,
+                 probe_holding=None, probe_contact=None,
                  stage_drop=0., stage_gain=0., stage_gamma=1., probe_count=None,
                  fwd_horizon_start=2, fwd_bonus=0.05, fwd_hold_weight=1.5,
                  act_perp_clip=0.75, act_prog_cap=0.35,
@@ -150,10 +157,12 @@ class GoalPlanningAgent(LatentPolicyAgent):
                  recover_max_slips=2, **kwargs):
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
-        self.scoring = scoring
+        self.scoring = 'forward' if rrst else scoring
         self.fwd_horizon_start, self.fwd_bonus, self.fwd_hold_weight = fwd_horizon_start, fwd_bonus, fwd_hold_weight
         self.act_perp_clip, self.act_prog_cap = act_perp_clip, act_prog_cap
         self.recover = recover
+        self.rrst = bool(rrst)
+        self.rrst_alpha = float(rrst_alpha)
         self.recover_settle_steps = recover_settle_steps
         self.recover_stall_steps = recover_stall_steps
         self.recover_place_steps = recover_place_steps
@@ -167,7 +176,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
             if not (probe_holding and probe_count):
                 raise ValueError('stage_drop / stage_gain need probe_count and probe_holding')
             self.stage_probes = (HoldingProbe(probe_holding, device), CountProbe(probe_count, device))
-        elif probe_count and not recover:
+        elif probe_count and not (recover or rrst):
             from assignment.training.planning.count_probe import CountProbe
             from assignment.training.planning.probe import HoldingProbe
             if not probe_holding:
@@ -175,17 +184,17 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.stage_probes = (HoldingProbe(probe_holding, device), CountProbe(probe_count, device))
 
         self.hold_probe = self.stage_probes[0] if self.stage_probes is not None else None
-        if self.hold_probe is None and (scoring in ('forward', 'action') or recover):
+        if self.hold_probe is None and (self.scoring in ('forward', 'action') or recover or rrst):
             hp_path = Path(probe_holding) if probe_holding else DEFAULT_HOLDING_PROBE
-            if recover and not hp_path.exists():
-                raise FileNotFoundError(f'recover=True requires holding probe at {hp_path}')
+            if (recover or rrst) and not hp_path.exists():
+                raise FileNotFoundError(f'holding probe required at {hp_path}')
             if hp_path.exists():
                 from assignment.training.planning.probe import HoldingProbe
                 self.hold_probe = HoldingProbe(hp_path, device)
 
         self.contact_probe = None
         self.count_probe = self.stage_probes[1] if self.stage_probes is not None else None
-        if recover:
+        if recover or rrst:
             from assignment.training.planning.count_probe import CountProbe
             from assignment.training.planning.probe import HoldingProbe
             cp_path = Path(probe_contact) if probe_contact else DEFAULT_CONTACT_PROBE
@@ -194,12 +203,24 @@ class GoalPlanningAgent(LatentPolicyAgent):
             else:
                 kp_path = DEFAULT_COUNT_PROBE if DEFAULT_COUNT_PROBE.exists() else FALLBACK_COUNT_PROBE
             if not cp_path.exists():
-                raise FileNotFoundError(f'recover=True requires contact probe at {cp_path}')
+                raise FileNotFoundError(f'contact probe required at {cp_path}')
             if not kp_path.exists():
-                raise FileNotFoundError(f'recover=True requires count probe at {kp_path}')
+                raise FileNotFoundError(f'count probe required at {kp_path}')
             self.contact_probe = HoldingProbe(cp_path, device)
             if self.count_probe is None:
                 self.count_probe = CountProbe(kp_path, device)
+
+        self.rrst_net = None
+        self.rrst_dec = None
+        if rrst:
+            from assignment.training.planning.rrst_model import load_rrst_decoder, load_rrst_updater
+            up_path = Path(rrst_updater) if rrst_updater else DEFAULT_RRST_UPDATER
+            if not up_path.exists():
+                raise FileNotFoundError(f'rrst=True requires trained RRST updater at {up_path}')
+            self.rrst_net, _ = load_rrst_updater(up_path, device)
+            dec_path = Path(rrst_decoder) if rrst_decoder else DEFAULT_RRST_DECODER
+            if dec_path and dec_path.exists():
+                self.rrst_dec, _ = load_rrst_decoder(dec_path, device)
 
         for pr in (self.hold_probe, self.contact_probe, self.count_probe):
             if pr is not None:
@@ -230,15 +251,26 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.goal_events, self.mode, self._plan_mode = [], 'guided', 'guided'
         self.reach_trace, self._z, self._advances = [], None, []
         self.recover_trace, self.last_event, self.select_trace = [], {}, []
+        self._z_init = self.goals_nom = self.gap_nom = self._med_gap_nom = None
+        self.rrst_layout = self._rrst_stage_id = self._rrst_role_id = self._rrst_rel_pos = None
+        self._rrst_h = None
+        self._pred_queue = []
+        self._rrst_k_tower, self._rrst_k_before_hold, self._rrst_unheld_run = 0, 0, 0
+        self._rrst_free_counts, self._rrst_carry_dwell, self.rrst_shift_ratio = [], 0, 0.0
+        self._rrst_last_sync_call = -100
+        self.rrst_trace = []
         if goal_frames is not None:
-            self.goals = self._encode(np.asarray(goal_frames))
-            prev = torch.cat([self._encode(np.asarray(init_frame)[None]), self.goals[:-1]])
+            self._z_init = self._encode(np.asarray(init_frame)[None])[0]
+            self.goals_nom = self._encode(np.asarray(goal_frames))
+            self.goals = self.goals_nom.clone()
+            prev = torch.cat([self._z_init[None], self.goals[:-1]])
             delta = self.goals - prev
             self.goal_delta = delta
-            self.gap = delta.square().sum(-1)
+            self.gap_nom = delta.square().sum(-1)
+            self._med_gap_nom = self.gap_nom.median().clamp(min=1e-6)
+            self.gap = self.gap_nom.clone()
             self.goal_dir = delta / self.gap.clamp(min=1e-12).sqrt().unsqueeze(-1)
-            med_gap = self.gap.median().clamp(min=1e-6)
-            self.score_gap = self.gap.clamp(min=0.25*med_gap)
+            self.score_gap = self.gap.clamp(min=0.25*self._med_gap_nom)
             if self.hold_probe is not None and self.goals.size(-1) == len(self.hold_probe.mean):
                 ph = self.hold_probe.prob(self.goals[:, None])
                 gh = (ph >= self.hold_probe.threshold).tolist()
@@ -247,6 +279,165 @@ class GoalPlanningAgent(LatentPolicyAgent):
                 self.seg_end = _segment_ends(gh, include_post=not self.recover)
                 self.segments = self._build_segments(gh)
                 self.stage_carry = [c0 for _, c0, _, _ in self.segments]
+                if self.rrst:
+                    from assignment.training.planning.rrst_model import decompose_subgoals
+                    cp_nom = self.count_probe.probs(self.goals_nom).cpu().numpy() if self.count_probe is not None else None
+                    self.rrst_layout = decompose_subgoals(gh, cp_nom)
+                    self._rrst_stage_id = torch.from_numpy(self.rrst_layout.stage_id).to(self.goals.device)
+                    self._rrst_role_id = torch.from_numpy(self.rrst_layout.role_id).to(self.goals.device)
+                    self._rrst_rel_pos = torch.from_numpy(self.rrst_layout.rel_pos).to(self.goals.device)
+                    self._rrst_h = self.rrst_net.init_hidden(1, self.goals.device)
+
+    def _recompute_goal_geometry(self):
+        """Refresh delta/gap/score_gap after online RRST subgoal modification, floored by nominal median gap."""
+        prev = torch.cat([self._z_init[None], self.goals[:-1]])
+        delta = self.goals - prev
+        self.goal_delta = delta
+        min_gap = 0.25 * self._med_gap_nom
+        self.gap = delta.square().sum(-1).clamp(min=0.5 * self.gap_nom, max=2.5 * self.gap_nom).clamp(min=min_gap)
+        self.score_gap = self.gap
+        self.goal_dir = delta / self.gap.sqrt().unsqueeze(-1)
+
+    def _rrst_step(self, z):
+        """Online Recursive Residual Subgoal Transport + bidirectional phase sync after each executed block."""
+        from assignment.training.planning.rrst_model import (
+            ROLE_CARRY_MID, ROLE_CARRY_START, active_segment_residual, manifold_nominal_residual,
+        )
+        p_h = float(self.hold_probe.prob(z[None, None])[0])
+        p_c = float(self.contact_probe.prob(z[None, None])[0])
+        raw_c = bool(p_c >= self.contact_probe.threshold)
+        hist_c = self._raw_c = (self._raw_c + [raw_c])[-2:]
+        if self._rec_C is None:
+            self._rec_C = raw_c
+        elif len(hist_c) == 2 and hist_c[0] == hist_c[1] != self._rec_C:
+            self._rec_C = hist_c[1]
+        C = bool(self._rec_C)
+        H = bool(self._fwd_H)
+        cp = self.count_probe.probs(z[None])[0]  # (5,)
+        probe_t = torch.cat([
+            torch.tensor([p_h, p_c], device=z.device, dtype=torch.float32),
+            cp.float(),
+        ], dim=0)[None]  # (1, 7)
+
+        # Track unoccluded settled tower count when empty-handed
+        if not H:
+            self._rrst_free_counts = (self._rrst_free_counts + [cp])[-3:]
+            k_free = int(torch.stack(self._rrst_free_counts).mean(0).argmax())
+            if not C or len(self._rrst_free_counts) >= 2:
+                self._rrst_k_tower = k_free
+            self.k_real = self._rrst_k_tower
+        else:
+            self._rrst_free_counts = []
+            if self._fwd_rising_H:
+                self._rrst_k_before_hold = self._rrst_k_tower
+            self.k_real = self._rrst_k_tower
+
+        # 1. Online recursive GRU_theta + Delta_theta subgoal update (warm-start at t=0, transport at t>=1)
+        gate_val = 0.0
+        if len(self.executed) == 0:
+            zero_vec = torch.zeros_like(z)
+            _, self._rrst_h = self.rrst_net.forward_gru_sequence(
+                z[None, None], self._z_init[None], zero_vec[None, None], zero_vec[None, None],
+                probe_t[:, None], self._rrst_h,
+            )
+        else:
+            if self._pred_queue:
+                z_wm_pred = self._pred_queue.pop(0)
+            else:
+                z_wm_pred = z
+            e_dyn = z - z_wm_pred
+            e_nom = manifold_nominal_residual(z[None], self._z_init[None], self.goals_nom[None])[0]
+            m_t = torch.tensor([self.index], device=z.device, dtype=torch.long)
+            e_plan = active_segment_residual(z[None], self._z_init[None], self.goals[None], m_t)[0]
+
+            r_seq, self._rrst_h = self.rrst_net.forward_gru_sequence(
+                z[None, None], self._z_init[None], e_nom[None, None], e_dyn[None, None],
+                probe_t[:, None], self._rrst_h,
+            )
+            r_t = r_seq[:, 0]
+            g_next, _, gate = self.rrst_net.transport_step(
+                self.goals_nom[None], self.goals[None], z[None], self._z_init[None],
+                r_t, e_plan[None], e_dyn[None], probe_t,
+                self._rrst_stage_id[None], self._rrst_role_id[None], self._rrst_rel_pos[None], m_t,
+            )
+            gate_val = float(gate.item())
+            k_active = min(int(self._rrst_k_before_hold if H else self._rrst_k_tower), 3)
+            g_cand = self.goals_nom + self.rrst_alpha * (g_next[0] - self.goals_nom)
+            upd_mask = (self._rrst_stage_id >= k_active).unsqueeze(-1)
+            self.goals = torch.where(upd_mask, g_cand, self.goals)
+            self._recompute_goal_geometry()
+            self.rrst_shift_ratio = float(
+                ((self.goals[self.index] - self.goals_nom[self.index]).square().sum()
+                 / self.gap_nom[self.index].clamp(min=1e-6)).sqrt().item()
+            )
+
+        # 2. Standard subgoal advancement on updated G^(t)
+        prev_m = self.index
+        self.goal_index(z)
+
+        # 3. Bidirectional phase sync: slip/drop regression, collapse sync, and smooth carry progression
+        lay = self.rrst_layout
+        gh = self.goal_hold_fwd
+        if H:
+            self._rrst_unheld_run = 0
+            if self.index != prev_m:
+                self._rrst_carry_dwell = 0
+            else:
+                self._rrst_carry_dwell += 1
+            s_cur = int(lay.stage_id[self.index])
+            c_end = int(lay.stage_carry_end[s_cur])
+            role_cur = int(lay.role_id[self.index])
+            if role_cur in (ROLE_CARRY_START, ROLE_CARRY_MID) and self.index < c_end:
+                d_cur = float((z - self.goals[self.index]).square().sum())
+                d_nxt = float((z - self.goals[self.index + 1]).square().sum())
+                if (self._rrst_carry_dwell >= 6 and d_nxt < d_cur) or self._rrst_carry_dwell >= 16:
+                    old_m = self.index
+                    self._event('skip', old_m, old_m + 1, reason='rrst_carry_progress')
+                    self._set_index_fwd(old_m + 1)
+                    self._rrst_carry_dwell = 0
+        else:
+            self._rrst_carry_dwell = 0
+            self._rrst_unheld_run += 1
+            old_m = self.index
+            s_cur = int(lay.stage_id[old_m])
+            k_clamped = min(int(self._rrst_k_tower), 3)
+
+            # Subcase A: Stuck on a HOLD subgoal while empty-handed -> verify early placement vs drop/slip regression
+            if gh[old_m] and self._rrst_unheld_run >= 4:
+                entry_k = int(lay.stage_entry[k_clamped])
+                if self._rrst_k_tower > self._rrst_k_before_hold and self._seg_held:
+                    nxt_m = min(max(old_m + 1, entry_k), len(self.goals) - 1)
+                    if nxt_m != old_m:
+                        self._set_index_fwd(nxt_m)
+                        self._rrst_last_sync_call = self.calls
+                        self._event('rrst_sync', old_m, nxt_m, reason='placed_sync', stage=self._rrst_k_tower)
+                        self._rrst_unheld_run = 0
+                elif old_m > entry_k:
+                    self.index = entry_k
+                    self._seg_held = False
+                    self._rrst_last_sync_call = self.calls
+                    self._event('rrst_regress', old_m, entry_k, reason='drop_or_slip', stage=self._rrst_k_tower)
+                    self._rrst_unheld_run = 0
+
+            # Subcase B: Hands-free tower collapse or stage catch-up with cooldown
+            elif not C and self._rrst_unheld_run >= 6 and (self.calls - self._rrst_last_sync_call >= 12):
+                entry_k = int(lay.stage_entry[k_clamped])
+                if k_clamped < s_cur and entry_k < old_m:
+                    self.index = entry_k
+                    self._seg_held = False
+                    self._rrst_last_sync_call = self.calls
+                    self._event('rrst_regress', old_m, entry_k, reason='collapse_sync', stage=self._rrst_k_tower)
+                    self._rrst_unheld_run = 0
+                elif self._rrst_k_tower < 4 and k_clamped > s_cur and old_m < entry_k:
+                    self._set_index_fwd(entry_k)
+                    self._rrst_last_sync_call = self.calls
+                    self._event('rrst_sync', old_m, entry_k, reason='stage_catchup', stage=self._rrst_k_tower)
+                    self._rrst_unheld_run = 0
+
+        self.rrst_trace.append([
+            self.calls * STRIDE, self.index, int(H), int(C), int(self._rrst_k_tower),
+            round(self.rrst_shift_ratio, 3), round(gate_val, 3),
+        ])
 
     # ---- failure recovery ---------------------------------------------------------------------
 
@@ -836,6 +1027,10 @@ class GoalPlanningAgent(LatentPolicyAgent):
             self.last_distance = score
             best = int(score.argmin())
             self._log_select(pred, best, stage)
+            if self.rrst and pred is not None:
+                self._pred_queue = [pred[best, h].detach().clone() for h in range(min(self.execute, pred.size(1)))]
+        elif self.rrst and pred is not None:
+            self._pred_queue = [pred[0, h].detach().clone() for h in range(min(self.execute, pred.size(1)))]
         return blocks[best]
 
     def _stage(self, z):
@@ -955,7 +1150,9 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self._advances, self._z = [], z
         if self.hold_probe is not None:
             self._update_fwd_hold(z)
-        if self.recover:
+        if self.rrst:
+            self._rrst_step(z)
+        elif self.recover:
             self._recover_step(z)
         else:
             self.goal_index(z)
