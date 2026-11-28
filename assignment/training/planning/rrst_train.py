@@ -49,12 +49,19 @@ ROLE_NAMES = {
 
 
 class RRSTDataset:
-    """In-memory padded episode & anchor tensors for fast GPU sequence + recursive unroll training."""
+    """In-memory padded episode & anchor tensors for fast GPU sequence + recursive unroll training.
 
-    def __init__(self, data_dir: Path, subset: str, device='cuda'):
+    The large per-step / per-anchor tensors (z_seq, e_dyn_seq, e_nom_seq, probe_seq, g_nom, anchor targets)
+    are stored in `storage_dtype` (float16 by default: the dataset files already hold z_seq, g_nom and the
+    targets in float16, so only the two residuals are rounded) and get_anchors() returns float32 batches.
+    This halves GPU and host memory (about 7.8 -> 3.9 GB of GPU memory for ~1700 training scenes)."""
+
+    def __init__(self, data_dir: Path, subset: str, device='cuda', storage_dtype=torch.float16):
         self.data_dir = Path(data_dir)
         self.subset = subset
         self.device = torch.device(device)
+        self.storage_dtype = storage_dtype
+        np_store = np.float16 if storage_dtype == torch.float16 else np.float32
 
         manifest = json.loads((self.data_dir / 'manifest.json').read_text())
         self.z_mean = np.asarray(manifest['z_mean'], np.float32)
@@ -76,16 +83,16 @@ class RRSTDataset:
         p_dim = raw_eps[0]['probe_seq'].shape[-1]
 
         z_init = np.zeros((n_ep, d), np.float32)
-        g_nom = np.zeros((n_ep, m_max, d), np.float32)
+        g_nom = np.zeros((n_ep, m_max, d), np_store)
         goal_mask = np.zeros((n_ep, m_max), bool)
         stage_id = np.zeros((n_ep, m_max), np.int64)
         role_id = np.zeros((n_ep, m_max), np.int64)
         rel_pos = np.zeros((n_ep, m_max), np.float32)
         gap_nom = np.ones((n_ep, m_max), np.float32)
 
-        z_seq = np.zeros((n_ep, t_max, d), np.float32)
-        e_dyn_seq = np.zeros((n_ep, t_max, d), np.float32)
-        probe_seq = np.zeros((n_ep, t_max, p_dim), np.float32)
+        z_seq = np.zeros((n_ep, t_max, d), np_store)
+        e_dyn_seq = np.zeros((n_ep, t_max, d), np_store)
+        probe_seq = np.zeros((n_ep, t_max, p_dim), np_store)
         ep_modes = []
 
         anc_ep, anc_block, anc_m_star, anc_k_start = [], [], [], []
@@ -124,8 +131,8 @@ class RRSTDataset:
                 mask_pad[:m_i] = e['anc_mask'][a_idx]
                 if not mask_pad.any():
                     continue
-                targ_pad = np.zeros((m_max, d), np.float32)
-                targ_pad[:m_i] = e['anc_g_target'][a_idx].astype(np.float32)
+                targ_pad = np.zeros((m_max, d), np_store)
+                targ_pad[:m_i] = e['anc_g_target'][a_idx]
 
                 anc_ep.append(i)
                 anc_block.append(b_step)
@@ -148,15 +155,15 @@ class RRSTDataset:
         self.e_dyn_seq = torch.from_numpy(e_dyn_seq).to(self.device)
         self.probe_seq = torch.from_numpy(probe_seq).to(self.device)
 
-        # Precompute manifold nominal residual e_nom_seq on GPU in chunks
+        # Precompute manifold nominal residual e_nom_seq on GPU in chunks (float32 math, stored like z_seq)
         e_nom_chunks = []
         with torch.no_grad():
             for s0 in range(0, n_ep, 32):
                 s1 = min(n_ep, s0 + 32)
                 en = manifold_nominal_residual(
-                    self.z_seq[s0:s1], self.z_init[s0:s1], self.g_nom[s0:s1], self.goal_mask[s0:s1]
+                    self.z_seq[s0:s1].float(), self.z_init[s0:s1], self.g_nom[s0:s1].float(), self.goal_mask[s0:s1]
                 )
-                e_nom_chunks.append(en)
+                e_nom_chunks.append(en.to(storage_dtype))
         self.e_nom_seq = torch.cat(e_nom_chunks, dim=0)
         self.e_nom_seq[:, 0] = 0.0
 
@@ -188,18 +195,18 @@ class RRSTDataset:
             m_star=self.anc_m_star[idx],
             k_start=self.anc_k_start[idx],
             anc_mask=self.anc_mask[idx],
-            g_target=self.anc_target[idx],
+            g_target=self.anc_target[idx].float(),
             z_init=self.z_init[ep],
-            g_nom=self.g_nom[ep],
+            g_nom=self.g_nom[ep].float(),
             goal_mask=self.goal_mask[ep],
             stage_id=self.stage_id[ep],
             role_id=self.role_id[ep],
             rel_pos=self.rel_pos[ep],
             gap_nom=self.gap_nom[ep],
-            z_seq=self.z_seq[ep, :b_max],
-            e_nom_seq=self.e_nom_seq[ep, :b_max],
-            e_dyn_seq=self.e_dyn_seq[ep, :b_max],
-            probe_seq=self.probe_seq[ep, :b_max],
+            z_seq=self.z_seq[ep, :b_max].float(),
+            e_nom_seq=self.e_nom_seq[ep, :b_max].float(),
+            e_dyn_seq=self.e_dyn_seq[ep, :b_max].float(),
+            probe_seq=self.probe_seq[ep, :b_max].float(),
         )
 
 
@@ -537,13 +544,16 @@ def main():
     p.add_argument('--tau', type=float, default=0.25)
     p.add_argument('--device', default='cuda' if torch.cuda.is_available() else 'cpu')
     p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--storage-dtype', choices=('float16', 'float32'), default='float16',
+                   help='Dataset tensor storage on the device (batches are always float32)')
     args = p.parse_args()
 
     args.out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     device = torch.device(args.device)
 
-    val_ds = RRSTDataset(args.data, 'val', device=device)
+    storage = dict(float16=torch.float16, float32=torch.float32)[args.storage_dtype]
+    val_ds = RRSTDataset(args.data, 'val', device=device, storage_dtype=storage)
 
     if args.eval_only:
         ckpt_path = args.checkpoint or (args.out / 'model.pt')
@@ -556,7 +566,7 @@ def main():
             save_decoded_comparison_sheet(args.out / 'eval_subgoal_sheet.png', ema, dec, val_ds)
         return
 
-    train_ds = RRSTDataset(args.data, 'train', device=device)
+    train_ds = RRSTDataset(args.data, 'train', device=device, storage_dtype=storage)
     cfg = RRSTConfig(
         latent_dim=train_ds.z_init.size(-1),
         probe_dim=train_ds.probe_seq.size(-1),
