@@ -48,9 +48,16 @@ python -m assignment.training.planning.rrst_data \
     --modes offset swapped slip_drop compound \
     --anchors-per-rollout 3 \
     --onpolicy-frac 0.25 \
-    --workers 16 \
-    --gpus 0
+    --workers 12 \
+    --gpus 0 \
+    --resume
 ```
+Simulation workers never import torch; each spools a rollout's frames to `<out>/_spool/` as soon as it is
+simulated, and the main process (the only CUDA context) encodes them, writes `episodes/` + `decoder/` and then the
+completion marker `scenes/s{seed}.json`. `--resume` skips completed scenes (re-running the identical command
+continues after a crash; a larger `--scenes` extends a finished dataset). New scenes are held back while system
+`MemAvailable` < `--min-free-gb` (4). `manifest.json`, `decoder_frames.u8` and `decoder_latents.npz` are assembled at
+the end, or at any time from the scenes completed so far with `--finalize-only`.
 
 ### Step 2: Train & Evaluate the Latent-to-RGB Decoder ($D_\psi$)
 ```bash
