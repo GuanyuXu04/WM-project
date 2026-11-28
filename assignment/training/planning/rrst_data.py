@@ -4,16 +4,20 @@ Generates paired (nominal subgoals G^(0), perturbed prefix trajectory z_{0:t}, c
 oracle subgoals G*(s_t)) strictly on non-val splits (default: --split train) so the 300-scene
 val benchmark experiences zero data leakage.
 
-Perturbation families per training scene:
+Perturbation families per training scene (magnitudes calibrated on closed-loop DF rollouts, event stages on
+the e9 test-time failure distribution; see EVENT_STAGE_P, _offset_radius, _drop_distance):
   1. nominal   : Unperturbed scripted trajectory (teaches identity preservation Delta = 0).
-  2. offset    : Randomized XY placement offsets on box 1/2/3 (teaches centering future
-                 carry_end / post_place onto the actual off-center tower).
-  3. swapped   : Permuted box pick order, anchored both mid-carry and post-placement (teaches
-                 object-identity permutation: picking box A when box B is already held/stacked).
-  4. slip_drop : Grasp contact slips + lateral nudges and mid-transport drops (teaches updating
-                 pre_grasp / carry_start onto a displaced box's new table pose + phase regression).
-  5. compound  : Combined offset + order swap / slip + OU action noise, plus optional closed-loop
-                 diffusion-policy (df) rollouts to match test-time policy state distributions.
+  2. offset    : Off-centre placements on a random subset of boxes 1-3 (4-38 mm, 20% near-identity), which
+                 sometimes topple (teaches re-centring future carry_end / post_place on the actual tower).
+  3. swapped   : Permuted box pick order (teaches object-identity permutation).
+  4. slip_drop : One event at tower height k ~ EVENT_STAGE_P: a weak grasp + nudge (slip), a release over the
+                 tower edge or on the way (drop, 5-300 mm from the target), or carrying the box below the
+                 tower top so it strikes the tower (knock / collapse).
+  5. compound  : An offset followed by a later swap / slip / drop / knock, with stronger OU action noise.
+  plus closed-loop diffusion-policy (df) rollouts for --onpolicy-frac of the scenes, with anchors preferring
+  states right after a real failure (box lost from the hand, tower losing a box).
+Anchors are taken after the perturbation and spread over tower heights (_anchor_trial_order), and prefixes
+run to the full horizon so every height can be reached.
 
 Counterfactual targets (schema v2): the oracle resumes the controller phase in progress and its frames are
 time-warped onto the nominal subgoals between matching controller-phase boundaries, so an oracle branched from an
@@ -64,6 +68,9 @@ PROJECT_ROOT = Path(__file__).resolve().parents[3]
 # v2: counterfactual targets phase-aligned to G0 (identity test: unperturbed anchors give G* == G0), oracle
 # resumes in-progress phases, frozen-stage subgoals are not labelled. Not resumable from v1 data.
 SCHEMA = 'rrst-counterfactual-v2'
+# p2: event stage over k=0..3, DF-calibrated magnitudes, knock (collapse) events, anchors after the event spread
+# over tower heights, full-horizon prefixes, 300-block on-policy rollouts with failure-triggered anchors.
+PERTURBATIONS = 'p2'
 DEFAULT_WORLD_MODEL = PROJECT_ROOT / 'checkpoints/stack-baseline/smwm-c3.pt'
 DEFAULT_POLICY = PROJECT_ROOT / 'checkpoints/stack-baseline/df-smwm-c1-sigma04.pt'
 DEFAULT_HOLDING_PROBE = PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt'
@@ -493,96 +500,154 @@ def run_oracle_from_snapshot(te, seed, snap, ref, max_oracle_steps=1550):
     )
 
 
-def run_perturbed_prefix_and_anchors(te, seed, mode, rng_seed, ref, anchors_per_rollout=3):
+# Where perturbations happen (tower height k when the event starts). Test-time failures concentrate at k=1-2
+# (e9 goal-fwd, 900 episodes: grasp failures 19/37/36/30% of attempts and drops 12/33/58/35% of lifts at k=0/1/2/3).
+EVENT_STAGE_P = np.array([0.2, 0.3, 0.3, 0.2])
+
+
+def _offset_radius(rng):
+    """Placement offset radius (m). Closed-loop DF rollouts place the first box p50 15 / p90 30 mm from the goal
+    centre and boxes on a 1-box tower p50 34 / p90 49 mm off its centre; above ~38 mm on 50-60 mm boxes the box
+    mostly topples, which the knock event covers. 20% stay small (near-identity) so the model learns when not to
+    move the plan."""
+    u = rng.random()
+    lo, hi = (0.004, 0.012) if u < 0.2 else (0.012, 0.028) if u < 0.7 else (0.028, 0.038)
+    ang = float(rng.uniform(0, 2 * np.pi))
+    return float(rng.uniform(lo, hi)) * np.array([np.cos(ang), np.sin(ang)])
+
+
+def _drop_distance(rng):
+    """Release the carried box once it is this close (m) to its placement target. DF drops land p25 45 / p50 185 /
+    p90 360 mm from the tower: 35% at or over the tower edge, 65% lost on the way."""
+    return float(rng.uniform(0.005, 0.04) if rng.random() < 0.35 else rng.uniform(0.04, 0.30))
+
+
+def _sample_events(mode, rng):
+    """Perturbation events of one rollout as {kind: params}; each has the 'stage' (policy cursor) it starts at."""
+    def stage(lo=0, hi=3):
+        p = EVENT_STAGE_P[lo:hi + 1]
+        return int(lo + rng.choice(len(p), p=p / p.sum()))
+
+    def single(kind, s):
+        if kind == 'slip':
+            ang = float(rng.uniform(0, 2 * np.pi))
+            return dict(stage=s, grip=float(rng.uniform(0.32, 0.52)),
+                        nudge=float(rng.uniform(0.012, 0.026)) * np.array([np.cos(ang), np.sin(ang)]))
+        if kind == 'drop':
+            return dict(stage=s, dist=_drop_distance(rng))
+        if kind == 'knock':   # carry the box below the tower top so it strikes the tower (collapse)
+            return dict(stage=s, depth=float(rng.uniform(0.015, 0.04)))
+        raise ValueError(kind)
+
+    if mode == 'offset':
+        stages = [s for s in range(3) if rng.random() < 0.5] or [int(rng.integers(3))]
+        return {'offset': dict(stage=min(stages), xy={s: _offset_radius(rng) for s in stages})}
+    if mode == 'swapped':
+        i_a = int(rng.choice([0, 1, 2]))
+        i_b = int(rng.choice([j for j in range(4) if j != i_a]))
+        return {'swap': dict(stage=min(i_a, i_b), pair=(i_a, i_b))}
+    if mode == 'slip_drop':
+        s = stage()
+        kinds, p = (['slip', 'drop', 'knock'], [0.35, 0.45, 0.20]) if s >= 1 else (['slip', 'drop'], [0.45, 0.55])
+        kind = str(rng.choice(kinds, p=p))
+        return {kind: single(kind, s)}
+    if mode == 'compound':
+        s1 = int(rng.integers(2))
+        ev = {'offset': dict(stage=s1, xy={s1: _offset_radius(rng)})}
+        s2 = stage(s1 + 1, 3)
+        kinds = ['slip', 'drop', 'knock'] + (['swap'] if s2 < 3 else [])
+        kind = str(rng.choice(kinds))
+        if kind == 'swap':
+            ev['swap'] = dict(stage=s2, pair=(s2, int(rng.integers(s2 + 1, 4))))
+        else:
+            ev[kind] = single(kind, s2)
+        return ev
+    raise ValueError(mode)
+
+
+def _anchor_trial_order(cands, rng, max_trials, min_gap=4):
+    """Order in which to try oracle branches from candidate anchors (b_idx, tag, snap, k, held, priority).
+
+    Round-robin over tower heights k (a random order of the heights present, every round), a random candidate
+    of that height in each turn, at least `min_gap` blocks from the ones already picked. Priority candidates
+    (after the perturbation / after a real failure) are used if there are any. Replaces trying candidates in
+    time order, which put almost every anchor at k <= 1."""
+    pool = [c for c in cands if c[5]] or list(cands)
+    by_k = {}
+    for c in pool:
+        by_k.setdefault(c[3], []).append(c)
+    order, picked = [], []
+    while len(order) < max_trials and any(by_k.values()):
+        for k in rng.permutation(sorted(by_k)).tolist():
+            group = [c for c in by_k[k] if all(abs(c[0] - b) >= min_gap for b in picked)]
+            by_k[k] = group
+            if not group or len(order) >= max_trials:
+                continue
+            c = group[int(rng.integers(len(group)))]
+            by_k[k].remove(c)
+            order.append(c)
+            picked.append(c[0])
+    return order
+
+
+def run_perturbed_prefix_and_anchors(te, seed, mode, rng_seed, ref, anchors_per_rollout=3, horizon=1795):
     """Run a perturbed prefix rollout of `mode` in the scene env and branch the counterfactual oracle from
-    selected anchors. Returns MuJoCo states (prefix every STRIDE steps, oracle subgoal states), no frames."""
+    anchors after the perturbation, spread over tower heights. Returns MuJoCo states (prefix every STRIDE steps,
+    oracle subgoal states), no frames."""
     from assignment.training.data.scripted import ScriptedStackPolicy
     from assignment.training.data.signals import ActionNoise, NoiseSpec
 
     rng = np.random.default_rng([seed, rng_seed, 90210])
-    env = _restart(te, seed, 1200)
-
+    env = _restart(te, seed, horizon)
     pol = ScriptedStackPolicy(env, 'nominal', seed, recovery=True)
-
-    # Configure perturbation family
-    offset_map = {}
-    slip_stage = None
-    drop_stage = None
-    drop_dist = 0.04
-    nudge_xy = np.zeros(2)
-    noise = ActionNoise(NoiseSpec('ou', 0.04, 0.85), rng.integers(1 << 30))
-
-    if mode == 'offset':
-        # Off-center placements (12..28 mm) on stages 0, 1, and/or 2 while keeping tower standing
-        for c_idx in range(3):
-            ang = float(rng.uniform(0, 2 * np.pi))
-            rad = float(rng.uniform(0.012, 0.028 if c_idx == 0 else 0.022))
-            offset_map[c_idx] = rad * np.array([np.cos(ang), np.sin(ang)])
-    elif mode == 'swapped':
-        old = pol.order.copy()
-        perm = old.copy()
-        # Sample either within-height swap or cross-height swap (excluding picking a box after 3 done)
-        i_a = int(rng.choice([0, 1, 2]))
-        j_choices = [j for j in range(4) if j != i_a]
-        i_b = int(rng.choice(j_choices))
+    events = _sample_events(mode, rng)
+    noise = ActionNoise(NoiseSpec('ou', 0.075 if mode == 'compound' else 0.04, 0.85), rng.integers(1 << 30))
+    if 'swap' in events:
+        i_a, i_b = events['swap']['pair']
+        perm = pol.order.copy()
         perm[i_a], perm[i_b] = perm[i_b], perm[i_a]
         pol.order = perm
         pol.profiles.order = perm.copy()
-    elif mode == 'slip_drop':
-        if rng.random() < 0.5:
-            slip_stage = int(rng.choice([0, 1, 2]))
-            ang = float(rng.uniform(0, 2 * np.pi))
-            nudge_xy = float(rng.uniform(0.012, 0.026)) * np.array([np.cos(ang), np.sin(ang)])
-        else:
-            drop_stage = int(rng.choice([0, 1, 2]))
-            drop_dist = float(rng.uniform(0.04, 0.14))
-    elif mode == 'compound':
-        # Off-center box 0 + either swapped box 1/2 or slip/drop + stronger OU noise
-        ang = float(rng.uniform(0, 2 * np.pi))
-        offset_map[0] = float(rng.uniform(0.014, 0.026)) * np.array([np.cos(ang), np.sin(ang)])
-        if rng.random() < 0.5:
-            old = pol.order.copy()
-            old[1], old[2] = old[2], old[1]
-            pol.order = old
-            pol.profiles.order = old.copy()
-        else:
-            drop_stage = int(rng.choice([1, 2]))
-            drop_dist = float(rng.uniform(0.04, 0.11))
-        noise = ActionNoise(NoiseSpec('ou', 0.075, 0.85), rng.integers(1 << 30))
+    offset_map = events['offset']['xy'] if 'offset' in events else {}
+    fired = set()
 
     stride_states = [_get_mj_state(env)]
     raw_actions = []
-    candidate_snaps = []  # (block_idx, priority_tag, snap_dict)
-    slip_triggered = False
-    drop_triggered = False
-    max_steps = int(rng.integers(550, 1050))
-
-    for step in range(max_steps):
-        # Inject controlled perturbations into scripted controller
+    cands = []  # (block_idx, tag, snap, k, held, after_event)
+    for step in range(horizon):
         if pol.phase == 'select':
             pol.select(env)
             if pol.done:
                 break
-            if pol.cursor in offset_map:
-                pol.goal = pol.goal + offset_map[pol.cursor]
-            if slip_stage is not None and pol.cursor == slip_stage and not slip_triggered:
-                pol.closed = pol.open + float(rng.uniform(0.32, 0.52)) * (pol.closed - pol.open)
-                pol.source[:2] = pol.source[:2] + nudge_xy
-                slip_triggered = True
+            c = pol.cursor
+            if c in offset_map:
+                pol.goal = pol.goal + offset_map[c]
+            if 'slip' in events and c == events['slip']['stage'] and 'slip' not in fired:
+                ev = events['slip']
+                pol.closed = pol.open + ev['grip'] * (pol.closed - pol.open)
+                pol.source[:2] = pol.source[:2] + ev['nudge']
+                fired.add('slip')
+            if 'swap' in events and c == events['swap']['stage']:
+                fired.add('swap')
 
-        if (drop_stage is not None and pol.cursor == drop_stage and not drop_triggered
+        if ('knock' in events and pol.cursor == events['knock']['stage'] and 'knock' not in fired
+                and pol.phase == 'lift'):
+            # Carry (only the carry) below the tower top, so the box strikes the tower on its way.
+            pol.clearance = pol.support_height - events['knock']['depth']
+            fired.add('knock')
+        if ('drop' in events and pol.cursor == events['drop']['stage'] and 'drop' not in fired
                 and pol.phase == 'transport'):
             pos_xy = env.privileged()['object_pose'][pol.index, :2]
-            if np.linalg.norm(pos_xy - pol.goal) < drop_dist:
+            if np.linalg.norm(pos_xy - pol.goal) < events['drop']['dist']:
                 pol.release_wrist = env.data.qpos[env.qids[:3]].copy()
                 pol.transition(env, 'release', reason='synthetic_drop')
-                drop_triggered = True
+                fired.add('drop')
 
         action, label = pol.action(env, env.elapsed_steps)
         if action is None:
             break
         # Maintain offset during lower phase as in VariedBoxController
-        phase_name = label.rsplit('/', 1)[-1]
+        phase_name = _phase_of(label)
         if pol.cursor in offset_map and phase_name == 'lower':
             tr = env.privileged()
             pos_xy = tr['object_pose'][pol.index, :2]
@@ -593,6 +658,8 @@ def run_perturbed_prefix_and_anchors(te, seed, mode, rng_seed, ref, anchors_per_
             action = action.copy()
             action[:2] = np.clip(desired_xy - env.targets[:2], -0.0015, 0.0015) / env.action_scale[:2]
             action = np.clip(action, -1, 1).astype(np.float32)
+        if pol.cursor in offset_map and phase_name in ('release', 'retreat', 'settle'):
+            fired.add('offset')   # an off-centre box has been let go (it may stay, or topple: both count)
 
         noisy_action, _ = noise(action)
         term, trunc, info = _fast_step(te, noisy_action)
@@ -604,64 +671,38 @@ def run_perturbed_prefix_and_anchors(te, seed, mode, rng_seed, ref, anchors_per_
             row = env.history[-1]
             members, _ = tower(row, te.goal, te.half)
             k_now = int(members.sum())
-            is_hold = bool((row_lifted(row) & ~members).any())
-            any_gnd = bool((row['object_ground_contacts'] > 0).any())
-
-            if not any_gnd and k_now < NUM_STAGES and b_idx >= 3:
-                # Prioritize post-settlement, mid-carry of swapped/offset, and post-slip/drop anchors
-                tag = None
-                if mode == 'swapped' and is_hold and phase_name in ('lift', 'transport'):
-                    tag = 'swap_held'
-                elif mode in ('swapped', 'offset', 'compound') and not is_hold and k_now >= 1 and phase_name in ('retreat', 'settle', 'clear', 'approach'):
-                    tag = f'{mode}_settled_k{k_now}'
-                elif mode in ('slip_drop', 'compound') and (slip_triggered or drop_triggered) and not is_hold and row['object_hand_contacts'].sum() == 0:
-                    tag = 'post_slip_drop'
-                elif b_idx % 8 == 0:
-                    tag = 'periodic'
-
-                if tag is not None:
-                    candidate_snaps.append((b_idx, tag, dict(
-                        mj_state=_get_mj_state(env),
-                        targets=env.targets.copy(),
-                        history=list(env.history),
-                    )))
+            held = bool((row_lifted(row) & ~members).any())
+            if b_idx >= 3 and k_now < NUM_STAGES and not (row['object_ground_contacts'] > 0).any():
+                after = bool(fired)
+                tag = ('+'.join(sorted(fired)) if after else 'pre_event') + ('_held' if held else '_free')
+                cands.append((b_idx, tag, dict(mj_state=_get_mj_state(env), targets=env.targets.copy(),
+                                               history=list(env.history)), k_now, held, after))
 
         if info['placed'] >= NUM_STAGES or term or trunc:
             break
 
-    if not candidate_snaps or len(stride_states) < 5:
+    if not cands or len(stride_states) < 5:
         return None
-
-    # Stratified selection of up to anchors_per_rollout well-spaced anchors preferring high-value tags
-    priority = [c for c in candidate_snaps if c[1] != 'periodic']
-    pool = priority if len(priority) >= anchors_per_rollout else candidate_snaps
-    chosen_indices = np.linspace(0, len(pool) - 1, min(len(pool), anchors_per_rollout * 2), dtype=int)
-    seen_b = set()
-    ordered_cands = []
-    for idx in chosen_indices:
-        b_idx, tag, snap = pool[idx]
-        if all(abs(b_idx - prev_b) >= 4 for prev_b in seen_b):
-            seen_b.add(b_idx)
-            ordered_cands.append((b_idx, tag, snap))
-
     solved_anchors = []
-    for b_idx, tag, snap in ordered_cands:
+    for b_idx, tag, snap, _, _, _ in _anchor_trial_order(cands, rng, 2 * anchors_per_rollout):
         res = run_oracle_from_snapshot(te, seed, snap, ref)
         if res is not None:
             res['block_idx'] = int(b_idx)
-            res['tag'] = tag
+            res['tag'] = f'{mode}:{tag}'
             solved_anchors.append(res)
             if len(solved_anchors) >= anchors_per_rollout:
                 break
-
     if not solved_anchors:
         return None
 
     max_b = max(a['block_idx'] for a in solved_anchors)
     stride_states = stride_states[:max_b + 1]
-
     return dict(
         mode=mode,
+        events={k: {kk: (vv.tolist() if isinstance(vv, np.ndarray) else
+                         {s: x.tolist() for s, x in vv.items()} if isinstance(vv, dict) else vv)
+                    for kk, vv in v.items()} for k, v in events.items()},
+        fired=sorted(fired),
         stride_states=np.stack(stride_states),
         block_actions=_block_actions(raw_actions, len(stride_states)),
         anchors=solved_anchors,
@@ -699,13 +740,15 @@ def _spool_rollout(path, roll):
             arrays[f'a{a_i}_states'] = np.stack([states_by_j[j] for j in js])
         anchors.append({k: v for k, v in anc.items() if k != 'states_by_j'} | dict(has_states=states_by_j is not None))
     _save_npz(path, **arrays)
-    return dict(mode=roll['mode'], file=path.name, anchors=anchors)
+    return dict(mode=roll['mode'], file=path.name, anchors=anchors, events=roll.get('events', {}),
+                fired=roll.get('fired', []))
 
 
 def load_spooled_rollout(spool_dir, meta, render):
     """Load a spooled rollout and render its states (`render(states) -> (N, H, W, 3) uint8`)."""
     with np.load(Path(spool_dir) / meta['file']) as f:
-        roll = dict(mode=meta['mode'], stride_frames=render(f['stride_states']), block_actions=f['block_actions'])
+        roll = dict(mode=meta['mode'], stride_frames=render(f['stride_states']), block_actions=f['block_actions'],
+                    events=meta.get('events', {}), fired=meta.get('fired', []))
         anchors = []
         for a_i, am in enumerate(meta['anchors']):
             anc = {k: v for k, v in am.items() if k != 'has_states'}
@@ -785,13 +828,12 @@ def collect_scene_worker(job):
 def solve_onpolicy_snaps_worker(args_tuple):
     """Worker helper: counterfactual oracle states from candidate on-policy snapshots (physics only)."""
     seed, cand_snaps, ref, anchors_per_rollout = args_tuple
-    idxs = np.linspace(0, len(cand_snaps) - 1, min(len(cand_snaps), anchors_per_rollout * 2), dtype=int)
+    rng = np.random.default_rng([seed, 4242])
     solved = []
     te = _scene_env(seed)
     try:
         _restart(te, seed, 1795)
-        for ii in idxs:
-            b_idx, tag, snap = cand_snaps[ii]
+        for b_idx, tag, snap, _, _, _ in _anchor_trial_order(cand_snaps, rng, 2 * anchors_per_rollout):
             res = run_oracle_from_snapshot(te, seed, snap, ref)
             if res is not None:
                 res['block_idx'] = int(b_idx)
@@ -804,30 +846,36 @@ def solve_onpolicy_snaps_worker(args_tuple):
     return seed, solved
 
 
-def rollout_onpolicy_prefix(agent, te, seed, resolution, max_blocks=120):
+def rollout_onpolicy_prefix(agent, te, seed, resolution, max_blocks=300, every=3):
     """Closed-loop Diffusion-Forcing policy rollout of one scene (main process: GPU policy, CPU physics).
 
-    Renders live (the policy needs the frames). Captures real learner failure states as oracle anchor
-    candidates. Returns (dict(stride_frames, block_actions), cand_snaps) or None if no usable anchor was found."""
+    Renders live (the policy needs the frames). Candidate anchors every `every` blocks, flagged as priority
+    for a while after a real failure (a box falling out of the hand, the tower losing a box): those are the
+    states RRST has to handle at test time. 300 blocks reach towers of 2-3 boxes (120 never left k = 0-1).
+    Returns (dict(stride_frames, block_actions), cand_snaps) or None if no usable anchor was found."""
     agent.reset(seed=seed + 777_000)
-    env = _restart(te, seed, 600)
+    env = _restart(te, seed, STRIDE * max_blocks)
     env.resolution = resolution
 
     stride_frames, raw_actions, cand_snaps = [], [], []
+    prev_up, prev_k, last_event = None, 0, -10**6
     for b_idx in range(max_blocks):
         frame = _render_tiled(env)
         stride_frames.append(frame)
-        if b_idx >= 4 and b_idx % 6 == 0:
-            row = env.history[-1]
-            members, _ = tower(row, te.goal, te.half)
-            k_now = int(members.sum())
-            any_gnd = bool((row['object_ground_contacts'] > 0).any())
-            if not any_gnd and k_now < NUM_STAGES:
-                cand_snaps.append((b_idx, 'onpolicy_df', dict(
-                    mj_state=_get_mj_state(env),
-                    targets=env.targets.copy(),
-                    history=list(env.history),
-                )))
+        row = env.history[-1]
+        members, _ = tower(row, te.goal, te.half)
+        k_now = int(members.sum())
+        up = row_lifted(row) & ~members
+        if prev_up is not None and ((prev_up & ~up & (row['object_hand_contacts'] == 0)).any() or k_now < prev_k):
+            last_event = b_idx
+        prev_up, prev_k = up, k_now
+        after_failure = b_idx - last_event <= 24
+        if (b_idx >= 4 and (b_idx % every == 0 or after_failure) and k_now < NUM_STAGES
+                and not (row['object_ground_contacts'] > 0).any()):
+            held = bool(up.any())
+            cand_snaps.append((b_idx, 'onpolicy_df' + ('_after_failure' if after_failure else ''), dict(
+                mj_state=_get_mj_state(env), targets=env.targets.copy(), history=list(env.history),
+            ), k_now, held, after_failure))
         block = agent.step(frame)
         done = False
         for k in range(STRIDE):
@@ -995,7 +1043,7 @@ class SceneWriter:
             dec_rgb=roll['stride_frames'][samp_idx], dec_z=self._np(z_seq[samp_idx]),
         )
 
-    def write_episode(self, st, r_idx, mode, pre, anchors):
+    def write_episode(self, st, r_idx, mode, pre, anchors, events=None):
         """Write one episode npz; returns (rgb list, z list) of counterfactual frames for the decoder pool."""
         base = st['base']
         seed, subset, layout, g_nom = base['seed'], base['subset'], base['layout'], base['g_nom']
@@ -1051,6 +1099,7 @@ class SceneWriter:
         st['records'].append(dict(
             file=f'episodes/{ep_name}', seed=int(seed), subset=subset, mode=mode,
             length=int(len(pre['z_seq'])), subgoals=int(m_len), anchors=int(n_anc),
+            anchor_k=[int(k) for k in anc_k_start], **({'events': events} if events else {}),
         ))
         return dec_rgb, dec_z
 
@@ -1087,7 +1136,8 @@ class SceneWriter:
             pre = self.encode_prefix(roll)
             dec_rgb.append(pre['dec_rgb'])
             dec_z.append(pre['dec_z'])
-            cf_rgb, cf_z = self.write_episode(st, r_idx, roll['mode'], pre, roll['anchors'])
+            cf_rgb, cf_z = self.write_episode(st, r_idx, roll['mode'], pre, roll['anchors'],
+                                              events=dict(planned=roll['events'], fired=roll['fired']))
             dec_rgb += cf_rgb
             dec_z += cf_z
             del roll
@@ -1256,7 +1306,7 @@ def main():
         val_holdout_frac=args.val_holdout_frac, every=args.every, resolution=args.resolution,
         seed=args.seed, world_model=str(args.world_model), policy=str(args.policy),
         probe_holding=str(args.probe_holding), probe_contact=str(args.probe_contact),
-        probe_count=str(args.probe_count), schema=SCHEMA,
+        probe_count=str(args.probe_count), schema=SCHEMA, perturbations=PERTURBATIONS,
     )
     config_path = args.out / 'collect_config.json'
     if config_path.exists():
