@@ -259,6 +259,7 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self._rrst_free_counts, self._rrst_carry_dwell, self.rrst_shift_ratio = [], 0, 0.0
         self._rrst_last_sync_call = -100
         self.rrst_trace = []
+        self.oracle_trace = []
         if goal_frames is not None:
             self._z_init = self._encode(np.asarray(init_frame)[None])[0]
             self.goals_nom = self._encode(np.asarray(goal_frames))
@@ -297,6 +298,41 @@ class GoalPlanningAgent(LatentPolicyAgent):
         self.gap = delta.square().sum(-1).clamp(min=0.5 * self.gap_nom, max=2.5 * self.gap_nom).clamp(min=min_gap)
         self.score_gap = self.gap
         self.goal_dir = delta / self.gap.sqrt().unsqueeze(-1)
+
+    @torch.no_grad()
+    def oracle_update(self, res, z_star, apply=True, sync_index=True):
+        """Privileged counterfactual-oracle subgoals (evaluate.py --oracle-goals; diagnostic only).
+
+        res: OracleWorker.query() result for the current state; z_star: (n, d) latents of its frames, the
+        oracle's phase-aligned subgoals for indices res['j'] (stages >= the tower height it starts from).
+        Logs, per refreshed subgoal j, |g_j - g*_j|^2 / gap0_j for the current subgoals and for G0 (the RRST
+        validation metric; < tau is a hit), and for an RRST agent also the per-dimension MSE in its
+        normalised latent space. apply=True replaces those subgoals (a perfect RRST); sync_index=True also
+        moves the active subgoal to the oracle's current one, m*."""
+        row = dict(step=self.calls*STRIDE, m=int(self.index), ok=bool(res.get('ok')),
+                   reason=res.get('reason'), sec=round(float(res.get('seconds', 0.0)), 2))
+        if z_star is not None:
+            js = torch.as_tensor(res['j'], device=self.goals.device, dtype=torch.long)
+            gap = self.gap_nom[js].clamp(min=1e-6)
+            d_cur, d_nom = self.goals[js] - z_star, self.goals_nom[js] - z_star
+            row.update(k=int(res['k_start']), held=bool(res['held_start']), m_star=int(res['m_star']),
+                       oracle_steps=int(res['oracle_steps']), j=res['j'].tolist(),
+                       r_cur=[round(float(v), 4) for v in d_cur.square().sum(-1) / gap],
+                       r_nom=[round(float(v), 4) for v in d_nom.square().sum(-1) / gap])
+            if self.rrst_net is not None:
+                inv = 1.0 / self.rrst_net.z_std.clamp(min=1e-6)
+                row['mse_cur'] = [round(float(v), 5) for v in (d_cur * inv).square().mean(-1)]
+                row['mse_nom'] = [round(float(v), 5) for v in (d_nom * inv).square().mean(-1)]
+            if apply:
+                self.goals[js] = z_star
+                self._recompute_goal_geometry()
+                m_star = int(res['m_star'])
+                if sync_index and m_star != self.index:
+                    old = self.index
+                    self.index = m_star
+                    self._seg_held = bool(self._fwd_H) or bool(res['held_start'])
+                    self._event('oracle_sync', old, m_star, stage=int(res['k_start']))
+        self.oracle_trace.append(row)
 
     def _rrst_step(self, z):
         """Online Recursive Residual Subgoal Transport + bidirectional phase sync after each executed block."""

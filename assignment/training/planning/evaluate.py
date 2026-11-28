@@ -40,7 +40,7 @@ DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count5-mlp-c1.pt'
 DEFAULT_RRST_UPDATER = PROJECT_ROOT / 'checkpoints/rrst/updater/model.pt'
 DEFAULT_RRST_DECODER = PROJECT_ROOT / 'checkpoints/rrst/decoder/model.pt'
 SWITCH_TYPES = ('advance', 'skip', 'catch_up', 'recover_grasp', 'recover_sync', 'policy_on',
-                'rrst_regress', 'rrst_sync')
+                'rrst_regress', 'rrst_sync', 'oracle_sync')
 
 
 def parse_kind(kind):
@@ -394,6 +394,9 @@ def agent_info(agent, kind, n_goals, found, total_steps):
         goal_info.update(
             # [step, m, H, C, k_tower, shift_ratio, gate] per agent frame
             rrst_trace=agent.rrst_trace)
+    if getattr(agent, 'oracle_trace', None):
+        # one row per oracle query (--oracle-goals), see agent.oracle_update
+        goal_info.update(oracle_trace=agent.oracle_trace)
     return goal_info
 
 
@@ -456,23 +459,34 @@ def run_episode(job):
     return episode_record(env_fields, goal_info, sample_seed, agent_s, time.time() - ep.start)
 
 
-def _env_worker(conn, gpu, task_kwargs, resolution):
-    """vec engine: one CPU process running EpisodeEnv episodes on request (physics + EGL rendering)."""
+def _env_worker(conn, gpu, task_kwargs, resolution, oracle_refs=None):
+    """vec engine: one CPU process running EpisodeEnv episodes on request (physics + EGL rendering).
+    With oracle_refs (--oracle-goals), also answers ('oracle',) with privileged oracle subgoal frames."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _die_with_parent()
     os.environ['MUJOCO_GL'] = 'egl'
     os.environ['MUJOCO_EGL_DEVICE_ID'] = str(gpu)
     ep = None
+    oracle = None
+    if oracle_refs:
+        from assignment.training.planning.oracle_goals import OracleWorker
+        oracle = OracleWorker(oracle_refs)
     while True:
         msg = conn.recv()
         if msg[0] == 'reset':
             _, seed, episode_seed = msg
             seed_globals(episode_seed)
             ep = EpisodeEnv(seed, task_kwargs, resolution)
+            if oracle is not None:
+                oracle.start(seed)
             conn.send(('obs',) + ep.observe())
+        elif msg[0] == 'oracle':
+            conn.send(('oracle', oracle.query(ep.env)))
         elif msg[0] == 'act':
             if ep.act(msg[1]):
                 fields, found = ep.result()
+                if oracle is not None:
+                    oracle.close()
                 conn.send(('done', fields, found))
                 ep = None
             else:
@@ -490,11 +504,13 @@ class VecRunner:
     each env executes its next block. A finished slot immediately starts the next scene."""
 
     def __init__(self, kind, checkpoint, world_model, config, n_envs, gpu, task, resolution, goals,
-                 compile=True, ctx=None):
+                 compile=True, ctx=None, oracle=None):
         os.environ['CUDA_VISIBLE_DEVICES'] = str(gpu)
         from assignment.training.planning import vec
         self.vec = vec
         self.kind, self.config, self.goals, self.n = kind, config, goals, n_envs
+        # oracle: None, or dict(refs=cache path, mode='apply'|'log', every=rounds, sync_index=bool)
+        self.oracle = oracle
         template = make_agent(kind, checkpoint, world_model, config)
         if not vec.supported(template):
             raise ValueError(f'--engine vec does not support {type(template).__name__}; use --engine proc')
@@ -505,7 +521,8 @@ class VecRunner:
         self.conns, self.procs = [], []
         for _ in range(n_envs):
             parent, child = ctx.Pipe()
-            proc = ctx.Process(target=_env_worker, args=(child, gpu, task, resolution), daemon=True)
+            proc = ctx.Process(target=_env_worker, daemon=True,
+                               args=(child, gpu, task, resolution, oracle['refs'] if oracle else None))
             proc.start()
             self.conns.append(parent)
             self.procs.append(proc)
@@ -534,6 +551,7 @@ class VecRunner:
         for slot in range(self.n):
             if pending:
                 slots[slot] = self._start(slot, *pending.pop())
+        rnd = 0
         while slots:
             obs = {}
             for slot in list(slots):
@@ -551,6 +569,9 @@ class VecRunner:
                 continue
             order = sorted(obs)
             agents = [self.agents[s] for s in order]
+            rnd += 1
+            if self.oracle and rnd % self.oracle['every'] == 0:
+                self._oracle_round([s for s in order if self.agents[s].calls >= 4])
             t0 = time.time()
             with torch.no_grad():
                 zs = self.vec.encode_batch(agents, np.stack([obs[s][0] for s in order]), self.n)
@@ -566,6 +587,20 @@ class VecRunner:
                     st['frames'].append(frame if gf is None else
                                         np.concatenate([frame, goal_panel(agents[k], gf)], axis=0))
                 self.conns[s].send(('act', blocks[k]))
+
+    def _oracle_round(self, due):
+        """Ask every due env (in parallel) for oracle subgoals of its current state, then apply / log them in
+        its agent before this round's observe(), so the agent advances and plans on the refreshed subgoals."""
+        import torch
+        for s in due:
+            self.conns[s].send(('oracle',))
+        replies = {s: self.conns[s].recv()[1] for s in due}
+        with torch.no_grad():
+            for s, res in replies.items():
+                agent = self.agents[s]
+                z_star = agent._encode(res['frames']) if res.get('ok') else None
+                agent.oracle_update(res, z_star, apply=self.oracle['mode'] == 'apply',
+                                    sync_index=self.oracle['sync_index'])
 
     def close(self, kill=False):
         for conn, proc in zip(self.conns, self.procs):
@@ -847,6 +882,15 @@ def main():
                         "whole episode per --workers process (needed for df / nopt kinds and --save-latents). "
                         "The two differ in floating-point rounding only; compare runs of the same engine.")
     p.add_argument('--envs', type=int, default=16, help='vec engine: episodes run in parallel')
+    p.add_argument('--oracle-goals', choices=('off', 'apply', 'log'), default='off',
+                   help='Diagnostic, privileged (vec engine): every --oracle-every planning rounds, run the RRST '
+                        'counterfactual oracle from the true simulator state. apply: replace the remaining '
+                        'subgoals with the oracle\'s (upper bound of a perfect RRST); log: only record how far the '
+                        "agent's subgoals are from them (test-time RRST error). See oracle_goals.py")
+    p.add_argument('--oracle-every', type=int, default=16, help='--oracle-goals: planning rounds between queries')
+    p.add_argument('--oracle-no-sync', action='store_true',
+                   help="--oracle-goals apply: keep the agent's own active-subgoal index instead of moving it "
+                        "to the oracle's current subgoal m*")
     p.add_argument('--no-compile', action='store_true', help='vec engine: run the networks eagerly')
     p.add_argument('--gpus', default='0', help='GPU ids (the vec engine uses the first one only)')
     p.add_argument('--workers', type=int, default=8, help='proc engine: worker processes')
@@ -864,6 +908,13 @@ def main():
             p.error('--save-latents needs --engine proc')
         if args.envs < 1:
             p.error('--envs must be >= 1')
+    if args.oracle_goals != 'off':
+        if args.engine != 'vec':
+            p.error('--oracle-goals needs --engine vec')
+        if parse_kind(args.kind) not in (('goal-fwd', False), ('rrst-fwd', False)):
+            p.error('--oracle-goals supports --kind goal-fwd and rrst-fwd')
+        if args.oracle_every < 1:
+            p.error('--oracle-every must be >= 1')
 
     out_dir = PROJECT_ROOT / 'planning_eval' / args.run_name
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -929,8 +980,13 @@ def main():
     else:
         if len(gpus) > 1:
             print(f'--engine vec uses one GPU: {gpus[0]} (ignoring {gpus[1:]})', flush=True)
+        oracle = None
+        if args.oracle_goals != 'off':
+            from assignment.training.planning.oracle_goals import load_or_build_refs
+            oracle = dict(refs=str(load_or_build_refs(args.goals, seeds, workers=args.envs)),
+                          mode=args.oracle_goals, every=args.oracle_every, sync_index=not args.oracle_no_sync)
         runner = VecRunner(args.kind, str(args.checkpoint), wm, agent_config, args.envs, gpus[0], task,
-                           args.resolution, goals_path, compile=not args.no_compile, ctx=ctx)
+                           args.resolution, goals_path, compile=not args.no_compile, ctx=ctx, oracle=oracle)
         run_jobs = runner.run
     try:
         for si, sample_seed in enumerate(args.seed):
