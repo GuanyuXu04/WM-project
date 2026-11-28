@@ -15,28 +15,41 @@ Perturbation families per training scene:
   5. compound  : Combined offset + order swap / slip + OU action noise, plus optional closed-loop
                  diffusion-policy (df) rollouts to match test-time policy state distributions.
 
-Pipeline (reground_data-style: workers write their own outputs, only metadata crosses processes):
-  * simulation workers (CPU, no torch) spool each rollout's frames to <out>/_spool/ as soon as it is
-    simulated, so a worker never holds more than one rollout of frames;
-  * the main process (the only CUDA context) encodes spooled scenes with the frozen world model + probes,
-    writes episodes/, decoder/ samples and, last, the completion marker scenes/s{seed}.json;
-  * --resume skips completed scenes; the run ends by assembling manifest.json + decoder_frames.u8 /
-    decoder_latents.npz (also available any time via --finalize-only).
+Counterfactual targets (schema v2): the oracle resumes the controller phase in progress and its frames are
+time-warped onto the nominal subgoals between matching controller-phase boundaries, so an oracle branched from an
+unperturbed state reproduces G^(0) (identity test: ~0.02 nominal subgoal gaps).
+
+Pipeline (workers write their own outputs, only metadata crosses processes):
+  * simulation workers are physics only (no torch, GL disabled): one env per scene, and every rollout's MuJoCo
+    states are spooled to <out>/_spool/s{seed}/ as soon as it is simulated; meta.pkl, written last, marks a
+    finished simulation;
+  * the main process (the only GL and CUDA context) renders the spooled states, encodes them with the frozen
+    world model + probes, writes episodes/, decoder/ samples (fsync'ed) and, last, the completion marker
+    scenes/s{seed}.json, then deletes the spool;
+  * --resume skips completed scenes and reuses finished spooled simulations; the run ends by assembling
+    manifest.json + decoder_frames.u8 / decoder_latents.npz (also available any time via --finalize-only).
 
 Usage:
     python -m assignment.training.planning.rrst_data \\
         --out dataset/rrst/train-cf --scenes 400 --workers 12 --gpus 0 --resume
 """
 import argparse
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import ProcessPoolExecutor
 import json
 import multiprocessing as mp
 import os
 from pathlib import Path
+import pickle
 import shutil
 import time
 
+# Simulation workers must never open a GL/EGL context: on this kind of laptop the NVIDIA GPU can also drive a
+# display, and a dozen processes creating/destroying EGL contexts took the display (and once the GPU's GSP
+# firmware) down. The main process sets RRST_SIM_WORKER=1 for the pool; spawned workers import this module
+# before anything else, so GL is disabled before mujoco is imported and any accidental render() raises.
+if os.environ.get('RRST_SIM_WORKER') == '1':
+    os.environ['MUJOCO_GL'] = 'disable'
 os.environ.setdefault('MUJOCO_GL', 'egl')
 os.environ.setdefault('MUJOCO_EGL_DEVICE_ID', '0')
 
@@ -44,12 +57,13 @@ import mujoco
 import numpy as np
 
 from assignment.training.data.cache import ACTION_DIM, STRIDE
-from assignment.training.planning.rrst_layout import (
-    NUM_STAGES, ROLE_CARRY_END, ROLE_CARRY_MID, ROLE_CARRY_START, ROLE_POST_PLACE, ROLE_PRE_GRASP,
-    decompose_subgoals,
-)
+from assignment.training.data.signals import row_lifted, structure, tower
+from assignment.training.planning.rrst_layout import NUM_STAGES, decompose_subgoals
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# v2: counterfactual targets phase-aligned to G0 (identity test: unperturbed anchors give G* == G0), oracle
+# resumes in-progress phases, frozen-stage subgoals are not labelled. Not resumable from v1 data.
+SCHEMA = 'rrst-counterfactual-v2'
 DEFAULT_WORLD_MODEL = PROJECT_ROOT / 'checkpoints/stack-baseline/smwm-c3.pt'
 DEFAULT_POLICY = PROJECT_ROOT / 'checkpoints/stack-baseline/df-smwm-c1-sigma04.pt'
 DEFAULT_HOLDING_PROBE = PROJECT_ROOT / 'checkpoints/probe/holding-mlp-c1.pt'
@@ -57,13 +71,8 @@ DEFAULT_CONTACT_PROBE = PROJECT_ROOT / 'checkpoints/probe/contact-mlp-c1.pt'
 DEFAULT_COUNT_PROBE = PROJECT_ROOT / 'checkpoints/probe/count5-mlp-c1.pt'
 
 
-def _init_worker(counter, gpus, nice=0):
-    with counter.get_lock():
-        rank = counter.value
-        counter.value += 1
-    gpu = gpus[rank % len(gpus)]
-    os.environ['MUJOCO_GL'] = 'egl'
-    os.environ['MUJOCO_EGL_DEVICE_ID'] = str(gpu)
+def _init_worker(nice=0):
+    """Simulation worker setup. GL is already disabled for this process (see the top of the module)."""
     if nice:
         os.nice(nice)
 
@@ -98,36 +107,117 @@ def _is_upright(env, obj_idx):
     return abs(float(rmat[2, 2])) > 0.80
 
 
-def make_counterfactual_oracle(task_env, seed):
-    """Build a privileged recovery controller initialized cleanly from the live MuJoCo state.
+def _scene_env(seed):
+    """One StackTaskEnv per scene, reused by every rollout of that scene in a worker (reset is deterministic:
+    mj_resetData + fixed settling, no RNG), instead of building and compiling a new model for each rollout."""
+    from assignment.training.data.task import StackTaskEnv, TaskConfig
+    return StackTaskEnv(TaskConfig(target_count=NUM_STAGES, horizon=1795, terminate_on_ground=False), seed)
 
-    Handles:
-      - Already-stacked partial towers (including off-center towers without waiting 21 steps)
-      - A box currently held in mid-air (keeps fingers closed and carries to actual tower top)
-      - Out-of-order towers (reorders remaining candidates around whatever is already stacked/held)
-      - Displaced / rotated / tipped boxes (prioritizes upright boxes first, adapts clearance/height)
-    """
+
+def _restart(te, seed, horizon):
+    """Put the scene env back at the scene's initial state for a new rollout (identical to a fresh env)."""
+    from assignment.training.data.task import TaskConfig
+    te.task = TaskConfig(target_count=NUM_STAGES, horizon=horizon, terminate_on_ground=False)
+    te.reset(('init', seed))
+    return te.env
+
+
+def _fast_step(te, action):
+    """StackTaskEnv.step without the RL reward, shaping levels and observation features, which this collector
+    never reads. Same physics and the same members / hold / success / truncation bookkeeping, so the same
+    (terminated, truncated, info['count'], info['placed'])."""
+    task, env = te.task, te.env
+    env.step(action)
+    te.steps += 1
+    row = env.history[-1]
+    te.members, te.phi = structure(row, te.goal, te.half)
+    ground = row['object_ground_contacts'] > 0
+    new_ground = int((ground & ~te.ground).sum())
+    te.ground = ground
+    count = int(tower(row, te.goal, te.half)[0].sum())
+    released = row['object_hand_contacts'].sum() == 0
+    te.hold = te.hold + 1 if count >= te.start_count + task.target_count and released else 0
+    terminated = te.hold >= task.success_hold_steps or (task.terminate_on_ground and new_ground > 0)
+    truncated = not terminated and (te.steps >= task.horizon or env.status != 'running')
+    return terminated, truncated, dict(count=count, placed=count - te.start_count)
+
+
+def _is_held(te):
+    return bool((row_lifted(te.env.history[-1]) & ~te.members).any())
+
+
+def _block_actions(raw_actions, n_frames):
+    """(n_frames, ACTION_DIM) STRIDE-step action blocks aligned with frames taken every STRIDE steps."""
+    n_blocks = n_frames - 1
+    out = np.zeros((n_frames, ACTION_DIM), dtype=np.float32)
+    if n_blocks > 0:
+        acts = np.zeros((n_blocks * STRIDE, ACTION_DIM // STRIDE), np.float32)
+        k = min(len(raw_actions), n_blocks * STRIDE)
+        acts[:k] = np.asarray(raw_actions[:k], np.float32)
+        out[:n_blocks] = acts.reshape(n_blocks, ACTION_DIM)
+    return out
+
+
+def _finger_closure(pol, env):
+    """Fraction (0 open .. 1 closed) of the current finger targets between the box's open/closed calibration."""
+    span = pol.closed - pol.open
+    use = np.abs(span) > 1e-3
+    if not use.any():
+        return 0.0
+    return float(np.clip(np.median((env.targets[3:][use] - pol.open[use]) / span[use]), 0.0, 1.0))
+
+
+def make_counterfactual_oracle(task_env, seed):
+    """Build a privileged recovery controller from the live MuJoCo state that continues whatever is in progress.
+
+    The tower (hands-free, table-rooted members) gives the completed stages. The box the hand is working on
+    becomes the current stage and the controller resumes in the phase the state shows, so that from an
+    unperturbed state it replays the nominal controller (identity test: G* == G0):
+      - a lifted box: lift / transport / lower, by height and distance to the tower top;
+      - a box resting on the tower top (or on the goal zone, first box) under the hand: release, with the
+        finger opening inferred from the current finger targets;
+      - a box resting on the table under the hand: descend / close, with the finger closure inferred;
+      - free hand right above the next box and below the approach height: descend;
+      - otherwise the controller's own select -> clear -> approach.
+    Also handles out-of-order towers (remaining boxes reordered around what is stacked / in hand) and
+    displaced or tipped boxes (upright boxes first; live box height for tipped boxes)."""
     from assignment.training.data.scripted import ScriptedStackPolicy
-    from assignment.training.data.signals import row_lifted, tower
+    from assignment.training.data.signals import in_goal_zone
 
     env = task_env.env
     row = env.history[-1]
     members, _ = tower(row, task_env.goal, task_env.half)
-    up = row_lifted(row) & ~members
+    # In hand: touched and resting on nothing. Unlike row_lifted() no minimum height, so a box being lowered
+    # the last few millimetres onto the table counts as held, not as a loose box to pick up again.
+    resting = (row['object_table_contacts'] > 0) | (row['object_contacts'].sum(-1) > 0)
+    up = (row['object_hand_contacts'] > 0) & ~resting & ~members
+    touched = (row['object_hand_contacts'] > 0) & ~members & ~up
 
     pol = ScriptedStackPolicy(env, 'nominal', seed, recovery=True, max_retries=6, max_object_retries=3)
     stable = sorted(np.flatnonzero(members).tolist(), key=lambda i: float(row['object_bounds'][i, 1, 2]))
+    top = stable[-1] if stable else None
     held_idxs = np.flatnonzero(up).tolist()
     held = held_idxs[0] if held_idxs else None
 
-    # Sort remaining loose on-table boxes: upright first, then nominal height/mass rank
+    placing = grasping = None
+    for i in np.flatnonzero(touched).tolist():
+        on_top = (top is not None and (row['object_contacts'][i, top] > 0 or row['object_support'][top, i] > 0))
+        on_goal = (top is None and row['object_table_contacts'][i] > 0
+                   and bool(in_goal_zone(row['object_bounds'][i], task_env.goal, task_env.half)))
+        if (on_top or on_goal) and placing is None:
+            placing = i
+        elif row['object_table_contacts'][i] > 0 and grasping is None:
+            grasping = i
+    current = held if held is not None else placing if placing is not None else grasping
+
+    # Remaining loose on-table boxes: the one in hand first, then upright first, then nominal height/mass rank.
     rank_map = {obj_i: r for r, obj_i in enumerate(pol.order)}
     remaining = sorted(
         (i for i in range(len(pol.order))
-         if i not in stable and i != held and row['object_ground_contacts'][i] == 0),
+         if i not in stable and i != current and row['object_ground_contacts'][i] == 0),
         key=lambda i: (0 if _is_upright(env, i) else 1, rank_map[i]),
     )
-    new_order = stable + ([held] if held is not None else []) + remaining
+    new_order = stable + ([current] if current is not None else []) + remaining
     if len(new_order) < NUM_STAGES:
         return None, len(stable), (held is not None)
 
@@ -143,289 +233,274 @@ def make_counterfactual_oracle(task_env, seed):
     pol.select(env)
     pol.previous_scored = set(stable)
 
-    # Adapt grasp height to live object bounding box if box tipped on its side
     i_cur = pol.index
+    spec_dz = float(env.config.objects[i_cur].size[2])
     live_dz = float(row['object_bounds'][i_cur, 1, 2] - row['object_bounds'][i_cur, 0, 2])
+    # A tipped box on the table gets its live height; held/upright boxes keep the nominal one (as select() does).
+    box_dz = spec_dz if (i_cur == held or _is_upright(env, i_cur)) else live_dz
     pol.source = row['object_pose'][i_cur, :3].copy()
+    pol.lift_start = float(pol.source[2])
     if stable:
-        pol.support = stable[-1]
-        pol.goal = row['object_pose'][pol.support, :2].copy()
-        pol.support_height = float(row['object_bounds'][pol.support, 1, 2])
+        pol.support = top
+        pol.goal = row['object_pose'][top, :2].copy()
+        pol.support_height = float(row['object_bounds'][top, 1, 2])
     else:
         pol.support = None
         pol.goal = np.array([env.config.goal_x, env.config.goal_y])
         pol.support_height = 0.0
-    pol.clearance = max(0.18, pol.support_height + live_dz + 0.06)
+    pol.clearance = max(0.18, pol.support_height + box_dz + 0.06)
 
-    if held is not None:
-        pos = row['object_pose'][held, :3]
-        pol.phase = 'transport' if pos[2] >= pol.clearance - 0.012 else 'lift'
-        pol.age = 0
-
+    wrist = env.data.qpos[env.qids[:3]].copy()
+    offset = env.rotation @ pol.center
+    pos = row['object_pose'][i_cur, :3]
+    phase, age = 'clear', 0
+    if i_cur == held:
+        if np.linalg.norm(pos[:2] - pol.goal) < 0.006 and pos[2] < pol.clearance - 0.004:
+            phase = 'lower'
+        else:
+            phase = 'transport' if pos[2] >= pol.clearance - 0.012 else 'lift'
+    elif i_cur == placing:
+        pol.release_wrist = wrist
+        phase, age = 'release', int(round(25 * (1.0 - _finger_closure(pol, env))))
+    else:
+        # Descent runs at the 4 mm/step z limit; its age matters (it can end on the age >= 40 timeout).
+        descend_age = int(max(0.0, pol.clearance - offset[2] - wrist[2]) / 0.004)
+        if i_cur == grasping:
+            c = _finger_closure(pol, env)
+            phase, age = ('close', min(25, int(round(15 * c)))) if c > 0.05 else ('descend', descend_age)
+        elif (np.linalg.norm(wrist[:2] - (pol.source[:2] - offset[:2])) < 0.006
+              and wrist[2] < pol.clearance - offset[2] - 0.003):
+            phase, age = 'descend', descend_age
+    pol.phase, pol.age = phase, age
     return pol, len(stable), (held is not None)
 
 
-def run_nominal_reference(seed, resolution=128, every=80, horizon=1795):
-    """Run nominal scripted controller (matching goals.py) and collect init_frame, sub_frames, and prefix."""
+def _phase_of(label):
+    return label.rsplit('/', 1)[-1] if label else 'stop'
+
+
+def _phase_timeline(stages, phases):
+    """Per-stage controller-phase intervals of the last attempt at each stage.
+
+    stages[t-1], phases[t-1]: policy cursor and controller phase while computing control step t, whose
+    resulting state (and frame) has index t. Returns {stage: [[phase, a, b], ...]}: states a..b-1 belong
+    to that phase. A 'clear' after other phases of the same stage is a retry, so only the last attempt
+    (the one that completed the stage) is kept."""
+    tl = {}
+    for t, (s, ph) in enumerate(zip(stages, phases), start=1):
+        segs = tl.setdefault(int(s), [])
+        if segs and segs[-1][0] == ph:
+            segs[-1][2] = t + 1
+            continue
+        if ph == 'clear' and segs:
+            segs.clear()
+        segs.append([ph, t, t + 1])
+    return tl
+
+
+def _locate(tl, s, t):
+    """(phase, u) of state t inside stage s of a timeline, u in [0, 1); (None, 0) if not in its last attempt."""
+    for ph, a, b in tl.get(s, []):
+        if a <= t < b:
+            return ph, (t - a) / (b - a)
+    return None, 0.0
+
+
+def run_nominal_reference(te, seed, every=80, horizon=1795):
+    """Nominal scripted rollout (matching goals.py): subgoals every `every` steps until the 4th box is counted.
+
+    Returns MuJoCo states (rendered later by the main process) for the initial frame, the subgoals and the
+    STRIDE-step prefix, plus the controller's stage/phase timeline that aligns oracle rollouts to the
+    nominal subgoals by phase (see _warp_slots)."""
     from assignment.training.data.scripted import ScriptedStackPolicy
-    from assignment.training.data.signals import row_lifted
-    from assignment.training.data.task import StackTaskEnv, TaskConfig
 
-    te = StackTaskEnv(TaskConfig(target_count=NUM_STAGES, horizon=horizon, terminate_on_ground=False), seed)
-    te.reset(('init', seed))
-    env = te.env
-    env.resolution = resolution
-
+    env = _restart(te, seed, horizon)
     pol = ScriptedStackPolicy(env, 'nominal', seed, recovery=True)
-    init_frame = _render_tiled(env)
-
-    stage_frames = np.zeros((NUM_STAGES, resolution, 2 * resolution, 3), np.uint8)
-    stage_steps = np.full(NUM_STAGES, -1, dtype=np.int32)
-    sub_frames, sub_steps, sub_holds, sub_placed = [], [], [], []
-
-    stride_frames = [init_frame]
-    raw_actions = []
+    init_state = _get_mj_state(env)
+    stride_states = [init_state]
+    sub_states, sub_steps, sub_holds = [], [], []
+    raw_actions, stages, phases = [], [], []
+    done = False
 
     for step in range(horizon):
-        action, _ = pol.action(env, env.elapsed_steps)
+        cursor = pol.cursor
+        action, label = pol.action(env, env.elapsed_steps)
         if action is None:
             break
-        _, _, terminated, truncated, info = te.step(action)
+        stages.append(cursor)
+        phases.append(_phase_of(label))
+        terminated, truncated, info = _fast_step(te, action)
         raw_actions.append(action.copy())
-        row = env.history[-1]
-        is_hold = bool((row_lifted(row) & ~te.members).any())
-
+        is_hold = _is_held(te)
         if (step + 1) % STRIDE == 0:
-            stride_frames.append(_render_tiled(env))
-
-        for k in range(1, min(info['placed'], NUM_STAGES) + 1):
-            if stage_steps[k - 1] < 0:
-                stage_steps[k - 1] = step + 1
-                stage_frames[k - 1] = _render_tiled(env)
-
-        if stage_steps[-1] < 0 and (step + 1) % every == 0:
-            sub_frames.append(_render_tiled(env))
+            stride_states.append(_get_mj_state(env))
+        done = info['placed'] >= NUM_STAGES
+        if done or (step + 1) % every == 0:   # the last subgoal is the moment the 4th box is counted
+            sub_states.append(_get_mj_state(env))
             sub_steps.append(step + 1)
             sub_holds.append(is_hold)
-            sub_placed.append(int(info['placed']))
-
-        if stage_steps[-1] >= 0:
-            sub_frames.append(stage_frames[-1])
-            sub_steps.append(int(stage_steps[-1]))
-            sub_holds.append(is_hold)
-            sub_placed.append(int(info['placed']))
-            break
-        if terminated or truncated:
+        if done or terminated or truncated:
             break
 
-    te.close()
-    if stage_steps[-1] < 0 or len(sub_frames) < 8:
+    if not done or len(sub_states) < 8:
         return None
-
-    # Trim raw_actions to align with stride_frames
-    n_blocks = len(stride_frames) - 1
-    block_actions = np.zeros((len(stride_frames), ACTION_DIM), dtype=np.float32)
-    if n_blocks > 0:
-        block_actions[:n_blocks] = np.asarray(raw_actions[:n_blocks * STRIDE], np.float32).reshape(n_blocks, ACTION_DIM)
-
     layout = decompose_subgoals(sub_holds)
+    timeline = _phase_timeline(stages, phases)
+    slot_phase = []
+    for t in sub_steps:
+        s = int(stages[t - 1])
+        ph, u = _locate(timeline, s, t)
+        slot_phase.append((s, ph, u))
     return dict(
         seed=seed,
-        init_frame=init_frame,
-        sub_frames=np.stack(sub_frames),
+        init_state=init_state,
+        sub_states=np.stack(sub_states),
         sub_steps=np.asarray(sub_steps, np.int32),
-        sub_holds=np.asarray(sub_holds, bool),
-        sub_placed=np.asarray(sub_placed, np.int32),
         layout=layout,
-        stride_frames=np.stack(stride_frames),
-        block_actions=block_actions,
+        stride_states=np.stack(stride_states),
+        block_actions=_block_actions(raw_actions, len(stride_states)),
+        # Small, picklable alignment reference for every oracle branch of this scene.
+        ref=dict(layout=layout, timeline=timeline, slot_phase=slot_phase,
+                 sub_steps=[int(t) for t in sub_steps]),
     )
 
 
-def _extract_phase_aligned_subgoals(te, snapshot_states, cf_stages, k_start, held_start, carry_frac_start, layout):
-    """Render counterfactual subgoal frames aligned 1-to-1 with nominal layout slots j >= m_star.
+def _warp_slots(ref, orc_tl, k_start, orc_count4):
+    """Map each nominal subgoal still ahead of the oracle's start to an oracle state index.
 
-    cf_stages: dict s -> dict(start, h0, lower, h1, end) indices into snapshot_states.
-    Returns (m_star, target_mask (M,), rendered_frames dict {j: rgb}).
-    """
-    m_len = len(layout.stage_id)
-    target_mask = np.zeros(m_len, dtype=bool)
-    chosen_step = {}
+    Nominal subgoal j is the frame at state t_j, inside controller phase ph_j of stage s_j at fraction u_j.
+    It maps to the same fraction of the same phase of the same stage in the oracle rollout (piecewise-linear
+    time warping between matching phase boundaries); the last subgoal (the 4th box counted) maps to the
+    moment the oracle's 4th box is counted. When the oracle replays the nominal controller this is exactly
+    a time shift, so an unperturbed anchor gets G* == G0.
 
+    In the stage the oracle starts in, nominal phases before its first phase are behind the anchor; for that
+    first phase (and following ones while the oracle spends less time in them than nominal did) the
+    fraction already behind is estimated from the remaining duration, u_a = 1 - dur_oracle / dur_nominal.
+    Returns {j: oracle state index} (empty if nothing is ahead) or None if a stage is missing."""
+    slot_phase, nom_tl = ref['slot_phase'], ref['timeline']
+    m_len = len(slot_phase)
+    chosen = {}
     for s in range(k_start, NUM_STAGES):
-        if s not in cf_stages:
+        if not orc_tl.get(s) or not nom_tl.get(s):
             return None
-        info_s = cf_stages[s]
-        j_in_s = np.flatnonzero(layout.stage_id == s)
-        if len(j_in_s) == 0:
-            continue
+        o = {g[0]: g for g in orc_tl[s]}
+        n_segs = nom_tl[s]
+        behind = {}
+        if s == k_start:
+            n_order = [g[0] for g in n_segs]
+            first = orc_tl[s][0][0]
+            i_first = n_order.index(first) if first in n_order else 0
+            catching_up = first in n_order
+            for i, (ph, a, b) in enumerate(n_segs):
+                if i < i_first:
+                    behind[ph] = 1.0
+                elif catching_up and ph in o:
+                    u_a = min(max(1.0 - (o[ph][2] - o[ph][1]) / (b - a), 0.0), 1.0)
+                    behind[ph] = u_a
+                    catching_up = u_a > 0.0
+        # Stage-level fallback for subgoals in phases the oracle's last attempt does not have.
+        a_n, b_n = n_segs[0][1], n_segs[-1][2]
+        a_o, b_o = orc_tl[s][0][1], orc_tl[s][-1][2]
+        u_stage = min(max(1.0 - (b_o - a_o) / (b_n - a_n), 0.0), 1.0) if s == k_start else 0.0
+        for j, (s_j, ph, u) in enumerate(slot_phase):
+            if s_j != s:
+                continue
+            if j == m_len - 1 and orc_count4 is not None:
+                chosen[j] = int(orc_count4)
+                continue
+            if ph is not None and ph in o:
+                u_a = behind.get(ph, 0.0)
+                if u < u_a or u_a >= 1.0:
+                    continue
+                _, a2, b2 = o[ph]
+                t = a2 + (u - u_a) / (1.0 - u_a) * (b2 - a2)
+                chosen[j] = int(np.clip(round(t), a2, b2 - 1))
+            else:
+                t_j = ref['sub_steps'][j]
+                u_s = (t_j - a_n) / max(1, b_n - a_n)
+                if u_s < u_stage:
+                    continue
+                t = a_o + (u_s - u_stage) / max(1e-6, 1.0 - u_stage) * (b_o - a_o)
+                chosen[j] = int(np.clip(round(t), a_o, b_o - 1))
+    return chosen
 
-        j_pre = [int(j) for j in j_in_s if layout.role_id[j] == ROLE_PRE_GRASP]
-        j_hold = [int(j) for j in j_in_s if layout.role_id[j] in (ROLE_CARRY_START, ROLE_CARRY_MID, ROLE_CARRY_END)]
-        j_post = [int(j) for j in j_in_s if layout.role_id[j] == ROLE_POST_PLACE]
 
-        # Pre-grasp slots: hand right on top of the box's new table pose just before lift
-        pre_step = max(info_s['start'], info_s['h0'] - 15)
-        for idx_k, j in enumerate(j_pre):
-            if s == k_start and held_start:
-                continue  # already past pre_grasp in current mid-air state
-            frac = (idx_k + 1) / max(1, len(j_pre))
-            st = int(round(info_s['start'] + frac * (pre_step - info_s['start'])))
-            chosen_step[j] = np.clip(st, 0, len(snapshot_states) - 1)
-            target_mask[j] = True
-
-        # Carry slots: map [carry_start .. carry_end] onto [lift .. hover-centered-over-tower]
-        c_start_step = min(info_s['lower'], info_s['h0'] + max(5, (info_s['lower'] - info_s['h0']) // 4))
-        c_end_step = info_s['lower']
-        for idx_k, j in enumerate(j_hold):
-            u = 1.0 if len(j_hold) == 1 else idx_k / float(len(j_hold) - 1)
-            if s == k_start and held_start and u < carry_frac_start - 0.15 and idx_k < len(j_hold) - 1:
-                continue  # already past early carry
-            st = int(round(c_start_step + u * (c_end_step - c_start_step)))
-            chosen_step[j] = np.clip(st, 0, len(snapshot_states) - 1)
-            target_mask[j] = True
-
-        # Post-place slots: map onto [release+12 .. settle_end]
-        p_start_step = min(info_s['end'], info_s['h1'] + 12)
-        p_end_step = info_s['end']
-        for idx_k, j in enumerate(j_post):
-            u = 1.0 if len(j_post) == 1 else idx_k / float(len(j_post) - 1)
-            st = int(round(p_start_step + u * (p_end_step - p_start_step)))
-            chosen_step[j] = np.clip(st, 0, len(snapshot_states) - 1)
-            target_mask[j] = True
-
-    valid_js = sorted(chosen_step.keys())
-    if not valid_js:
-        return None
-    m_star = int(valid_js[0])
-
-    # Render only the unique selected snapshot indices!
-    env = te.env
-    unique_steps = sorted(set(chosen_step.values()))
-    step_to_rgb = {}
-    for st in unique_steps:
-        mujoco.mj_setState(env.model, env.data, snapshot_states[st], mujoco.mjtState.mjSTATE_INTEGRATION)
+def render_states(env, states):
+    """Render MuJoCo states (main process only): setState + mj_forward + both cameras. Matches rendering live
+    after env.step to ~0.002 nominal subgoal gaps in world-model latent space."""
+    frames = []
+    for st in np.atleast_2d(states):
+        mujoco.mj_setState(env.model, env.data, st, mujoco.mjtState.mjSTATE_INTEGRATION)
         mujoco.mj_forward(env.model, env.data)
-        step_to_rgb[st] = _render_tiled(env)
-
-    frames_by_j = {j: step_to_rgb[chosen_step[j]] for j in valid_js}
-    return m_star, target_mask, frames_by_j
+        frames.append(_render_tiled(env))
+    return np.stack(frames)
 
 
-def run_oracle_from_snapshot(seed, resolution, snap, layout, max_oracle_steps=1550):
-    """Restore snapshot `snap` and run counterfactual oracle to 4 stacked boxes; extract subgoal RGBs."""
-    from assignment.training.data.signals import row_lifted, tower
-    from assignment.training.data.task import StackTaskEnv, TaskConfig
+def run_oracle_from_snapshot(te, seed, snap, ref, max_oracle_steps=1550):
+    """Restore snapshot `snap` into the scene env, run the counterfactual oracle until the 4th box is counted,
+    and return the oracle states phase-aligned to the nominal subgoals still ahead (see _warp_slots)."""
+    from assignment.training.data.task import TaskConfig
 
-    te = StackTaskEnv(TaskConfig(target_count=NUM_STAGES, horizon=1795, terminate_on_ground=False), seed)
-    te.reset(('init', seed))
+    te.task = TaskConfig(target_count=NUM_STAGES, horizon=1795, terminate_on_ground=False)
     env = te.env
-    env.resolution = resolution
     _set_mj_state(env, snap['mj_state'], snap['targets'], 0, snap['history'])
     row0 = env.history[-1]
-    te.members, _ = tower(row0, te.goal, te.half)
-    te.start_count = 0
+    te.members, te.phi = structure(row0, te.goal, te.half)
+    te.ground = row0['object_ground_contacts'] > 0
+    te.steps = te.hold = te.start_count = 0
 
     oracle, k_start, held_start = make_counterfactual_oracle(te, seed)
     if oracle is None or k_start >= NUM_STAGES:
-        te.close()
         return None
 
-    # Estimate carry fraction at start if holding
-    carry_frac_start = 0.0
-    if held_start:
-        pos_xy = row0['object_pose'][oracle.index, :2]
-        src_xy = np.asarray(env.config.objects[oracle.index].xy)
-        tot_d = float(np.linalg.norm(oracle.goal - src_xy)) + 1e-6
-        rem_d = float(np.linalg.norm(oracle.goal - pos_xy))
-        carry_frac_start = float(np.clip(1.0 - rem_d / tot_d, 0.0, 0.85))
-
-    snapshot_states = [_get_mj_state(env)]
-    cf_stages = {}
-    cur_s = k_start
-    stage_track = dict(start=0, h0=None, lower=None, h1=None, end=None)
-    reached_four = False
-
+    states = [_get_mj_state(env)]
+    stages, phases = [], []
+    count4 = None
     for step_i in range(1, max_oracle_steps + 1):
-        prev_cursor = oracle.cursor
+        cursor = oracle.cursor
         action, label = oracle.action(env, env.elapsed_steps)
-        if action is None:
-            action = np.zeros(25, dtype=np.float32)
-        _, _, term, trunc, info = te.step(action)
-        snapshot_states.append(_get_mj_state(env))
-
-        row = env.history[-1]
-        is_hold = bool((row_lifted(row) & ~te.members).any())
-        phase_name = label.rsplit('/', 1)[-1] if label else 'stop'
-
-        if is_hold:
-            if stage_track['h0'] is None:
-                stage_track['h0'] = step_i
-            stage_track['h1'] = step_i
-            if phase_name == 'lower' and stage_track['lower'] is None:
-                stage_track['lower'] = step_i
-
-        # Detect completion of stage cur_s
-        if (oracle.cursor > prev_cursor and oracle.cursor > cur_s) or (cur_s == NUM_STAGES - 1 and info['count'] >= NUM_STAGES and not is_hold):
-            if stage_track['h0'] is None:
-                stage_track['h0'] = stage_track['start']
-                stage_track['h1'] = step_i
-            if stage_track['lower'] is None:
-                stage_track['lower'] = stage_track['h1']
-            stage_track['end'] = step_i
-            cf_stages[cur_s] = dict(stage_track)
-            if cur_s == NUM_STAGES - 1 and info['count'] >= NUM_STAGES:
-                # Step 8 more hands-free steps so final post_place frame is cleanly retracted
-                for _ in range(8):
-                    a2, _ = oracle.action(env, env.elapsed_steps)
-                    if a2 is None:
-                        a2 = np.zeros(25, dtype=np.float32)
-                    te.step(a2)
-                    snapshot_states.append(_get_mj_state(env))
-                cf_stages[cur_s]['end'] = len(snapshot_states) - 1
-                reached_four = True
-                break
-            cur_s = oracle.cursor
-            stage_track = dict(start=step_i, h0=None, lower=None, h1=None, end=None)
-
-        # If a retry happened inside oracle on cur_s, reset stage_track to the clean retry attempt!
-        if phase_name == 'clear' and stage_track['h0'] is not None and oracle.cursor == cur_s:
-            stage_track = dict(start=step_i, h0=None, lower=None, h1=None, end=None)
-
-        if term or trunc:
+        if action is None:      # the oracle gave up (or ran out of boxes) before 4 were counted
             break
-
-    if not reached_four or any(s not in cf_stages for s in range(k_start, NUM_STAGES)):
-        te.close()
+        stages.append(cursor)
+        phases.append(_phase_of(label))
+        term, trunc, info = _fast_step(te, action)
+        states.append(_get_mj_state(env))
+        if info['count'] >= NUM_STAGES and not _is_held(te):
+            count4 = step_i     # same event that ends the nominal reference (its last subgoal)
+            break
+        # A box on the floor can never be a tower member again (and is never picked up): 4 is out of reach,
+        # so stop instead of simulating the rest of a branch that is discarded anyway.
+        if term or trunc or (env.history[-1]['object_ground_contacts'] > 0).any():
+            break
+    if count4 is None:
         return None
 
-    aligned = _extract_phase_aligned_subgoals(
-        te, snapshot_states, cf_stages, k_start, held_start, carry_frac_start, layout
-    )
-    te.close()
-    if aligned is None:
+    chosen = _warp_slots(ref, _phase_timeline(stages, phases), k_start, count4)
+    # Training freezes subgoals of completed stages at G0 (stage_id < k_start); a target there could never be met.
+    chosen = {j: i for j, i in (chosen or {}).items() if ref['layout'].stage_id[j] >= k_start}
+    if not chosen:
         return None
-    m_star, target_mask, frames_by_j = aligned
+    target_mask = np.zeros(len(ref['slot_phase']), dtype=bool)
+    target_mask[list(chosen)] = True
     return dict(
         k_start=k_start,
         held_start=held_start,
-        m_star=m_star,
+        m_star=int(min(chosen)),
         target_mask=target_mask,
-        frames_by_j=frames_by_j,
+        states_by_j={j: states[i] for j, i in chosen.items()},
+        oracle_steps=int(len(states) - 1),
     )
 
 
-def run_perturbed_prefix_and_anchors(seed, mode, rng_seed, resolution, layout, anchors_per_rollout=3):
-    """Run a perturbed prefix rollout of `mode` and branch counterfactual oracle from selected anchors."""
+def run_perturbed_prefix_and_anchors(te, seed, mode, rng_seed, ref, anchors_per_rollout=3):
+    """Run a perturbed prefix rollout of `mode` in the scene env and branch the counterfactual oracle from
+    selected anchors. Returns MuJoCo states (prefix every STRIDE steps, oracle subgoal states), no frames."""
     from assignment.training.data.scripted import ScriptedStackPolicy
-    from assignment.training.data.signals import ActionNoise, NoiseSpec, row_lifted, tower
-    from assignment.training.data.task import StackTaskEnv, TaskConfig
+    from assignment.training.data.signals import ActionNoise, NoiseSpec
 
     rng = np.random.default_rng([seed, rng_seed, 90210])
-    te = StackTaskEnv(TaskConfig(target_count=NUM_STAGES, horizon=1200, terminate_on_ground=False), seed)
-    te.reset(('init', seed))
-    env = te.env
-    env.resolution = resolution
+    env = _restart(te, seed, 1200)
 
     pol = ScriptedStackPolicy(env, 'nominal', seed, recovery=True)
 
@@ -475,7 +550,7 @@ def run_perturbed_prefix_and_anchors(seed, mode, rng_seed, resolution, layout, a
             drop_dist = float(rng.uniform(0.04, 0.11))
         noise = ActionNoise(NoiseSpec('ou', 0.075, 0.85), rng.integers(1 << 30))
 
-    stride_frames = [_render_tiled(env)]
+    stride_states = [_get_mj_state(env)]
     raw_actions = []
     candidate_snaps = []  # (block_idx, priority_tag, snap_dict)
     slip_triggered = False
@@ -520,12 +595,12 @@ def run_perturbed_prefix_and_anchors(seed, mode, rng_seed, resolution, layout, a
             action = np.clip(action, -1, 1).astype(np.float32)
 
         noisy_action, _ = noise(action)
-        _, _, term, trunc, info = te.step(noisy_action)
+        term, trunc, info = _fast_step(te, noisy_action)
         raw_actions.append(noisy_action.copy())
 
         if (step + 1) % STRIDE == 0:
             b_idx = (step + 1) // STRIDE
-            stride_frames.append(_render_tiled(env))
+            stride_states.append(_get_mj_state(env))
             row = env.history[-1]
             members, _ = tower(row, te.goal, te.half)
             k_now = int(members.sum())
@@ -554,8 +629,7 @@ def run_perturbed_prefix_and_anchors(seed, mode, rng_seed, resolution, layout, a
         if info['placed'] >= NUM_STAGES or term or trunc:
             break
 
-    te.close()
-    if not candidate_snaps or len(stride_frames) < 5:
+    if not candidate_snaps or len(stride_states) < 5:
         return None
 
     # Stratified selection of up to anchors_per_rollout well-spaced anchors preferring high-value tags
@@ -572,7 +646,7 @@ def run_perturbed_prefix_and_anchors(seed, mode, rng_seed, resolution, layout, a
 
     solved_anchors = []
     for b_idx, tag, snap in ordered_cands:
-        res = run_oracle_from_snapshot(seed, resolution, snap, layout)
+        res = run_oracle_from_snapshot(te, seed, snap, ref)
         if res is not None:
             res['block_idx'] = int(b_idx)
             res['tag'] = tag
@@ -584,49 +658,59 @@ def run_perturbed_prefix_and_anchors(seed, mode, rng_seed, resolution, layout, a
         return None
 
     max_b = max(a['block_idx'] for a in solved_anchors)
-    stride_frames = stride_frames[:max_b + 1]
-    n_blocks = len(stride_frames) - 1
-    block_actions = np.zeros((len(stride_frames), ACTION_DIM), dtype=np.float32)
-    block_actions[:n_blocks] = np.asarray(raw_actions[:n_blocks * STRIDE], np.float32).reshape(n_blocks, ACTION_DIM)
+    stride_states = stride_states[:max_b + 1]
 
     return dict(
         mode=mode,
-        stride_frames=np.stack(stride_frames),
-        block_actions=block_actions,
+        stride_states=np.stack(stride_states),
+        block_actions=_block_actions(raw_actions, len(stride_states)),
         anchors=solved_anchors,
     )
 
 
-def _save_npz(path, **arrays):
-    """Uncompressed, atomic npz write (spool files are read back once and deleted)."""
+def _fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _save_npz(path, compressed=False, **arrays):
+    """Atomic, durable npz write: tmp file, fsync, rename. A scene's completion marker is written only after
+    its files, so after a crash or a hard power-off a marker never points at a truncated file."""
     tmp = path.with_name(path.name[:-len('.npz')] + '.tmp.npz')
-    np.savez(tmp, **arrays)
+    with open(tmp, 'wb') as f:
+        (np.savez_compressed if compressed else np.savez)(f, **arrays)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
 def _spool_rollout(path, roll):
-    """Write one rollout's frames (prefix + counterfactual subgoal frames) to disk; return its small metadata."""
-    arrays = dict(stride_frames=roll['stride_frames'], block_actions=roll['block_actions'])
+    """Write one rollout's MuJoCo states (prefix + counterfactual subgoal states) to disk; return its metadata."""
+    arrays = dict(stride_states=roll['stride_states'], block_actions=roll['block_actions'])
     anchors = []
     for a_i, anc in enumerate(roll['anchors']):
-        frames_by_j = anc.get('frames_by_j')
-        if frames_by_j is not None:
-            js = sorted(frames_by_j)
+        states_by_j = anc.get('states_by_j')
+        if states_by_j is not None:
+            js = sorted(states_by_j)
             arrays[f'a{a_i}_js'] = np.asarray(js, np.int32)
-            arrays[f'a{a_i}_frames'] = np.stack([frames_by_j[j] for j in js])
-        anchors.append({k: v for k, v in anc.items() if k != 'frames_by_j'} | dict(has_frames=frames_by_j is not None))
+            arrays[f'a{a_i}_states'] = np.stack([states_by_j[j] for j in js])
+        anchors.append({k: v for k, v in anc.items() if k != 'states_by_j'} | dict(has_states=states_by_j is not None))
     _save_npz(path, **arrays)
     return dict(mode=roll['mode'], file=path.name, anchors=anchors)
 
 
-def load_spooled_rollout(spool_dir, meta):
+def load_spooled_rollout(spool_dir, meta, render):
+    """Load a spooled rollout and render its states (`render(states) -> (N, H, W, 3) uint8`)."""
     with np.load(Path(spool_dir) / meta['file']) as f:
-        roll = dict(mode=meta['mode'], stride_frames=f['stride_frames'], block_actions=f['block_actions'])
+        roll = dict(mode=meta['mode'], stride_frames=render(f['stride_states']), block_actions=f['block_actions'])
         anchors = []
         for a_i, am in enumerate(meta['anchors']):
-            anc = {k: v for k, v in am.items() if k != 'has_frames'}
-            anc['frames_by_j'] = (dict(zip(f[f'a{a_i}_js'].tolist(), f[f'a{a_i}_frames']))
-                                  if am['has_frames'] else None)
+            anc = {k: v for k, v in am.items() if k != 'has_states'}
+            anc['frames_by_j'] = (dict(zip(f[f'a{a_i}_js'].tolist(), render(f[f'a{a_i}_states'])))
+                                  if am['has_states'] else None)
             anchors.append(anc)
     roll['anchors'] = anchors
     return roll
@@ -635,88 +719,98 @@ def load_spooled_rollout(spool_dir, meta):
 def collect_scene_worker(job):
     """Worker entry point: nominal reference + perturbed counterfactual rollouts for one scene.
 
-    Like reground_data, the worker writes its own (large) outputs to disk and returns only metadata:
-    every rollout is spooled to `spool_root/s{seed}/` as soon as it is simulated and then freed, so a
-    worker holds at most one rollout of uint8 frames. Workers never import torch; the main process
-    encodes spooled scenes on the GPU and deletes the spool."""
-    seed, resolution, every, modes, anchors_per_rollout, spool_root = job
+    Physics only: the worker never renders (GL is disabled in worker processes). Every rollout's MuJoCo
+    states are spooled to `spool_root/s{seed}/` as soon as it is simulated; `meta.pkl`, written last, marks
+    the spool complete, so a finished simulation survives a crash of the main process and --resume encodes it
+    instead of simulating it again. The main process renders, encodes, writes the scene and deletes the spool."""
+    i_cand, seed, every, modes, anchors_per_rollout, spool_root = job
     spool = Path(spool_root) / f's{seed:06d}'
     if spool.exists():
         shutil.rmtree(spool)
     spool.mkdir(parents=True)
-    nom = run_nominal_reference(seed, resolution=resolution, every=every)
-    if nom is None:
-        shutil.rmtree(spool, ignore_errors=True)
-        return dict(seed=seed, ok=False)
+    te = _scene_env(seed)
+    try:
+        nom = run_nominal_reference(te, seed, every=every)
+        if nom is None:
+            shutil.rmtree(spool, ignore_errors=True)
+            return dict(seed=seed, i_cand=i_cand, ok=False)
 
-    # 1. Nominal rollout itself (identity supervision across dense anchors)
-    n_nom_T = len(nom['stride_frames'])
-    nom_anchor_bs = np.linspace(2, max(2, n_nom_T - 2), min(4, max(1, n_nom_T - 2)), dtype=int).tolist()
-    nom_anchors = []
-    for b_idx in sorted(set(nom_anchor_bs)):
-        step_now = b_idx * STRIDE
-        # Active nominal subgoal index at step_now
-        m_star = int(np.searchsorted(nom['sub_steps'], step_now, side='right'))
-        m_star = min(m_star, len(nom['sub_steps']) - 1)
-        mask = np.arange(len(nom['sub_steps'])) >= m_star
-        k_now = int(nom['layout'].stage_id[m_star])
-        nom_anchors.append(dict(
-            block_idx=int(b_idx),
-            tag='nominal',
-            k_start=k_now,
-            held_start=bool(nom['layout'].hold_mask[m_star]),
-            m_star=m_star,
-            target_mask=mask,
-            frames_by_j=None,  # identical to nom['sub_frames']!
-        ))
-    _save_npz(spool / 'nom.npz', init_frame=nom['init_frame'], sub_frames=nom['sub_frames'])
-    metas = [_spool_rollout(spool / 'r00.npz', dict(
-        mode='nominal', stride_frames=nom['stride_frames'], block_actions=nom['block_actions'], anchors=nom_anchors))]
-    layout = nom['layout']
-    del nom
+        # 1. Nominal rollout itself (identity supervision across dense anchors)
+        n_nom_T = len(nom['stride_states'])
+        nom_anchor_bs = np.linspace(2, max(2, n_nom_T - 2), min(4, max(1, n_nom_T - 2)), dtype=int).tolist()
+        nom_anchors = []
+        for b_idx in sorted(set(nom_anchor_bs)):
+            step_now = b_idx * STRIDE
+            # Active nominal subgoal index at step_now
+            m_star = int(np.searchsorted(nom['sub_steps'], step_now, side='right'))
+            m_star = min(m_star, len(nom['sub_steps']) - 1)
+            mask = np.arange(len(nom['sub_steps'])) >= m_star
+            k_now = int(nom['layout'].stage_id[m_star])
+            nom_anchors.append(dict(
+                block_idx=int(b_idx),
+                tag='nominal',
+                k_start=k_now,
+                held_start=bool(nom['layout'].hold_mask[m_star]),
+                m_star=m_star,
+                target_mask=mask,
+                states_by_j=None,  # targets are G0 itself
+            ))
+        _save_npz(spool / 'nom.npz', init_state=nom['init_state'], sub_states=nom['sub_states'])
+        metas = [_spool_rollout(spool / 'r00.npz', dict(
+            mode='nominal', stride_states=nom['stride_states'], block_actions=nom['block_actions'], anchors=nom_anchors))]
+        layout, ref = nom['layout'], nom['ref']
+        del nom
 
-    # 2. Perturbed counterfactual rollouts (episode index r = position among the successful rollouts)
-    for r_i, mode in enumerate(modes):
-        pert = run_perturbed_prefix_and_anchors(
-            seed, mode, rng_seed=r_i + 1, resolution=resolution,
-            layout=layout, anchors_per_rollout=anchors_per_rollout,
-        )
-        if pert is not None:
-            metas.append(_spool_rollout(spool / f'r{len(metas):02d}.npz', pert))
-        del pert
+        # 2. Perturbed counterfactual rollouts (episode index r = position among the successful rollouts)
+        for r_i, mode in enumerate(modes):
+            pert = run_perturbed_prefix_and_anchors(
+                te, seed, mode, rng_seed=r_i + 1, ref=ref, anchors_per_rollout=anchors_per_rollout)
+            if pert is not None:
+                metas.append(_spool_rollout(spool / f'r{len(metas):02d}.npz', pert))
+            del pert
+    finally:
+        te.close()
 
-    return dict(seed=seed, ok=True, spool=str(spool), layout=layout, rollouts=metas)
+    res = dict(seed=seed, i_cand=i_cand, ok=True, spool=str(spool), layout=layout, ref=ref, rollouts=metas)
+    tmp = spool / 'meta.tmp.pkl'
+    with open(tmp, 'wb') as f:
+        pickle.dump(res, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, spool / 'meta.pkl')
+    _fsync_dir(spool)
+    return res
 
 
 def solve_onpolicy_snaps_worker(args_tuple):
-    """Worker helper: solve counterfactual oracle targets from candidate on-policy snapshots."""
-    seed, resolution, cand_snaps, layout, anchors_per_rollout = args_tuple
+    """Worker helper: counterfactual oracle states from candidate on-policy snapshots (physics only)."""
+    seed, cand_snaps, ref, anchors_per_rollout = args_tuple
     idxs = np.linspace(0, len(cand_snaps) - 1, min(len(cand_snaps), anchors_per_rollout * 2), dtype=int)
     solved = []
-    for ii in idxs:
-        b_idx, tag, snap = cand_snaps[ii]
-        res = run_oracle_from_snapshot(seed, resolution, snap, layout)
-        if res is not None:
-            res['block_idx'] = int(b_idx)
-            res['tag'] = tag
-            solved.append(res)
-            if len(solved) >= anchors_per_rollout:
-                break
+    te = _scene_env(seed)
+    try:
+        _restart(te, seed, 1795)
+        for ii in idxs:
+            b_idx, tag, snap = cand_snaps[ii]
+            res = run_oracle_from_snapshot(te, seed, snap, ref)
+            if res is not None:
+                res['block_idx'] = int(b_idx)
+                res['tag'] = tag
+                solved.append(res)
+                if len(solved) >= anchors_per_rollout:
+                    break
+    finally:
+        te.close()
     return seed, solved
 
 
-def rollout_onpolicy_prefix(agent, seed, resolution, max_blocks=120):
+def rollout_onpolicy_prefix(agent, te, seed, resolution, max_blocks=120):
     """Closed-loop Diffusion-Forcing policy rollout of one scene (main process: GPU policy, CPU physics).
 
-    Captures real learner failure states as oracle anchor candidates. Returns
-    (dict(stride_frames, block_actions), cand_snaps) or None if no usable anchor was found."""
-    from assignment.training.data.signals import tower
-    from assignment.training.data.task import StackTaskEnv, TaskConfig
-
+    Renders live (the policy needs the frames). Captures real learner failure states as oracle anchor
+    candidates. Returns (dict(stride_frames, block_actions), cand_snaps) or None if no usable anchor was found."""
     agent.reset(seed=seed + 777_000)
-    te = StackTaskEnv(TaskConfig(target_count=NUM_STAGES, horizon=600, terminate_on_ground=False), seed)
-    te.reset(('init', seed))
-    env = te.env
+    env = _restart(te, seed, 600)
     env.resolution = resolution
 
     stride_frames, raw_actions, cand_snaps = [], [], []
@@ -737,7 +831,7 @@ def rollout_onpolicy_prefix(agent, seed, resolution, max_blocks=120):
         block = agent.step(frame)
         done = False
         for k in range(STRIDE):
-            _, _, term, trunc, info = te.step(block[k])
+            term, trunc, info = _fast_step(te, block[k])
             raw_actions.append(block[k].copy())
             if term or trunc or info['placed'] >= NUM_STAGES:
                 done = True
@@ -745,15 +839,12 @@ def rollout_onpolicy_prefix(agent, seed, resolution, max_blocks=120):
         if done:
             stride_frames.append(_render_tiled(env))
             break
-    te.close()
 
     cand_snaps = [c for c in cand_snaps if c[0] < len(stride_frames)]
     if not cand_snaps or len(stride_frames) < 5:
         return None
-    nb = len(stride_frames) - 1
-    block_actions = np.zeros((len(stride_frames), ACTION_DIM), dtype=np.float32)
-    block_actions[:nb] = np.asarray(raw_actions[:nb * STRIDE], np.float32).reshape(nb, ACTION_DIM)
-    return dict(stride_frames=np.stack(stride_frames), block_actions=block_actions), cand_snaps
+    return dict(stride_frames=np.stack(stride_frames),
+                block_actions=_block_actions(raw_actions, len(stride_frames))), cand_snaps
 
 
 class BatchEncoderAndProber:
@@ -828,7 +919,10 @@ class BatchEncoderAndProber:
 
 def _atomic_write_text(path, text):
     tmp = path.with_name(path.name + '.tmp')
-    tmp.write_text(text)
+    with open(tmp, 'w') as f:
+        f.write(text)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
 
 
@@ -849,16 +943,41 @@ def _mem_available_gb():
 
 
 class SceneWriter:
-    """Encodes spooled scenes on the GPU (main process) and writes per-scene outputs:
-    episodes/s{seed}_{r}_{mode}.npz, decoder/s{seed}.npz (sampled RGB/latent pairs) and, last, the
-    completion marker scenes/s{seed}.json. finalize() assembles manifest.json + decoder files."""
+    """Renders + encodes spooled scenes (main process: the only GL and CUDA context) and writes per-scene
+    outputs: episodes/s{seed}_{r}_{mode}.npz, decoder/s{seed}.npz (sampled RGB/latent pairs) and, last, the
+    completion marker scenes/s{seed}.json, then deletes the scene's spool. finalize() assembles manifest.json
+    + decoder files."""
 
-    def __init__(self, enc, out_dir):
+    def __init__(self, enc, out_dir, resolution, max_envs=4):
         self.enc = enc
         self.out = Path(out_dir)
         self.ep_dir = self.out / 'episodes'
         self.dec_dir = self.out / 'decoder'
         self.scene_dir = self.out / 'scenes'
+        self.resolution = resolution
+        self.max_envs = max_envs
+        self._envs = OrderedDict()   # seed -> StackTaskEnv with a live renderer (few, long-lived GL contexts)
+
+    def scene_env(self, seed):
+        """The scene's env in the main process (renderer for spooled states, physics for on-policy rollouts)."""
+        te = self._envs.pop(seed, None)
+        if te is None:
+            te = _scene_env(seed)
+            _restart(te, seed, 1795)
+            te.env.resolution = self.resolution
+        self._envs[seed] = te
+        while len(self._envs) > self.max_envs:
+            self._envs.popitem(last=False)[1].close()
+        return te
+
+    def release(self, seed):
+        te = self._envs.pop(seed, None)
+        if te is not None:
+            te.close()
+
+    def renderer(self, seed):
+        env = self.scene_env(seed).env
+        return lambda states: render_states(env, states)
 
     def _np(self, t):
         return t.cpu().numpy()
@@ -907,8 +1026,8 @@ class SceneWriter:
                 dec_z.append(cf_zs)
 
         ep_name = f's{seed:06d}_{r_idx:02d}_{mode}.npz'
-        np.savez_compressed(
-            self.ep_dir / ep_name,
+        _save_npz(
+            self.ep_dir / ep_name, compressed=True,
             seed=np.int32(seed),
             subset=subset,
             mode=mode,
@@ -947,21 +1066,24 @@ class SceneWriter:
         st['dec_z'].append(cat_z)
 
     def add_scene(self, res, subset, cand_index, dec_cap, rng):
-        """Encode + write the nominal and perturbed rollouts of one spooled scene, then delete its spool.
-        Returns the in-progress scene state (small: latents, records, capped decoder samples)."""
+        """Render, encode + write the nominal and perturbed rollouts of one spooled scene. The spool is kept
+        until finish_scene() has written the completion marker. Returns the in-progress scene state (small:
+        latents, records, capped decoder samples)."""
         spool = Path(res['spool'])
         enc = self.enc
+        render = self.renderer(res['seed'])
         with np.load(spool / 'nom.npz') as f:
-            init_frame, sub_frames = f['init_frame'], f['sub_frames']
+            init_frame, sub_frames = render(f['init_state'])[0], render(f['sub_states'])
         z_init = self._np(enc.encode_frames(init_frame[None])[0])          # (d,)
         g_nom = self._np(enc.encode_frames(sub_frames))                     # (M, d)
-        st = dict(base=dict(seed=res['seed'], subset=subset, layout=res['layout'], z_init=z_init, g_nom=g_nom,
-                            next_r_idx=len(res['rollouts'])),
-                  cand_index=int(cand_index), records=[], tags=Counter(), dec_rgb=[], dec_z=[], onpolicy=False)
+        st = dict(base=dict(seed=res['seed'], subset=subset, layout=res['layout'], ref=res['ref'], z_init=z_init,
+                            g_nom=g_nom, next_r_idx=len(res['rollouts'])),
+                  cand_index=int(cand_index), spool=str(spool), records=[], tags=Counter(), dec_rgb=[], dec_z=[],
+                  onpolicy=False)
         dec_rgb = [init_frame[None], sub_frames]
         dec_z = [z_init[None], g_nom]
         for r_idx, meta in enumerate(res['rollouts']):
-            roll = load_spooled_rollout(spool, meta)
+            roll = load_spooled_rollout(spool, meta, render)
             pre = self.encode_prefix(roll)
             dec_rgb.append(pre['dec_rgb'])
             dec_z.append(pre['dec_z'])
@@ -970,10 +1092,14 @@ class SceneWriter:
             dec_z += cf_z
             del roll
         self._add_decoder_pool(st, dec_rgb, dec_z, dec_cap, rng)
-        shutil.rmtree(spool, ignore_errors=True)
         return st
 
     def add_onpolicy(self, st, pre, anchors, dec_cap, rng):
+        render = self.renderer(st['base']['seed'])
+        for anc in anchors:   # the oracle workers return states; render them here
+            states_by_j = anc.pop('states_by_j')
+            js = sorted(states_by_j)
+            anc['frames_by_j'] = dict(zip(js, render(np.stack([states_by_j[j] for j in js]))))
         max_b = max(a['block_idx'] for a in anchors)
         t_keep = max_b + 1
         pre = dict(pre, z_seq=pre['z_seq'][:t_keep], z_wm_pred=pre['z_wm_pred'][:t_keep],
@@ -983,7 +1109,7 @@ class SceneWriter:
         st['onpolicy'] = True
 
     def finish_scene(self, st):
-        """Write the scene's decoder samples, then its completion marker (atomic, last)."""
+        """Write the scene's decoder samples, then its completion marker (durable, last), then drop its spool."""
         seed = st['base']['seed']
         n_dec = 0
         if st['dec_rgb']:
@@ -994,7 +1120,12 @@ class SceneWriter:
         rec = dict(seed=int(seed), cand_index=st['cand_index'], subset=st['base']['subset'],
                    onpolicy=bool(st['onpolicy']), episodes=st['records'], anchor_tags=dict(st['tags']),
                    decoder_pairs=int(n_dec))
+        for d in (self.ep_dir, self.dec_dir):   # the files' directory entries are on disk before the marker
+            _fsync_dir(d)
         _atomic_write_text(self.scene_dir / f's{seed:06d}.json', json.dumps(rec))
+        _fsync_dir(self.scene_dir)
+        shutil.rmtree(st['spool'], ignore_errors=True)
+        self.release(seed)
         return rec
 
 
@@ -1032,7 +1163,7 @@ def finalize(out_dir, z_mean, z_std, max_decoder_frames, target_scenes, extra=No
 
     failed = sorted(int(p.stem[1:]) for p in (out / 'scenes').glob('s*.failed'))
     manifest = dict(
-        schema='rrst-counterfactual-v1',
+        schema=SCHEMA,
         complete=len(scenes) >= target_scenes,
         **(extra or {}),
         z_mean=list(map(float, z_mean)),
@@ -1079,8 +1210,9 @@ def main():
     p.add_argument('--max-decoder-frames', type=int, default=40000,
                    help='Max (RGB, latent) pairs saved for training/evaluating LatentRGBDecoder')
     p.add_argument('--workers', type=int, default=12,
-                   help='Simulation processes. MuJoCo physics is CPU-bound; on a 24-core 8P+16E laptop, '
-                        'aggregate throughput peaks around 12 and drops beyond that')
+                   help='Simulation processes (physics only, no GPU). On a 24-core 8P+16E laptop the measured '
+                        'aggregate physics throughput is 978 / 1202 / 1350 / 1460 steps/s at 8 / 12 / 16 / 22 '
+                        'processes (power-limited), at ~0.3 GB each')
     p.add_argument('--min-free-gb', type=float, default=4.0,
                    help='Do not start new scenes while system MemAvailable is below this (avoids swap thrashing)')
     p.add_argument('--nice', type=int, default=10, help='Niceness of simulation workers (keeps the desktop responsive)')
@@ -1124,7 +1256,7 @@ def main():
         val_holdout_frac=args.val_holdout_frac, every=args.every, resolution=args.resolution,
         seed=args.seed, world_model=str(args.world_model), policy=str(args.policy),
         probe_holding=str(args.probe_holding), probe_contact=str(args.probe_contact),
-        probe_count=str(args.probe_count),
+        probe_count=str(args.probe_count), schema=SCHEMA,
     )
     config_path = args.out / 'collect_config.json'
     if config_path.exists():
@@ -1150,19 +1282,50 @@ def main():
         do_finalize()
         return
 
-    # Resume state = the completion markers. Leftovers of scenes that never completed are removed; those
-    # scenes are simulated again (deterministic per seed) and rewritten under the same names.
-    done_seeds = {int(f.stem[1:]) for f in (args.out / 'scenes').glob('s*.json')}
+    # Resume state = the completion markers (written last, after their files were fsync'ed). A marker whose
+    # files are missing or empty is dropped. Finished simulations still in the spool (meta.pkl written last by
+    # the worker) are encoded instead of simulated again; other leftovers are removed, and those scenes are
+    # simulated again (deterministic per seed) and rewritten under the same names.
+    done_seeds, bad_markers = set(), 0
+    for f in (args.out / 'scenes').glob('s*.json'):
+        try:
+            rec = json.loads(f.read_text())
+            files = [args.out / e['file'] for e in rec['episodes']]
+            if rec['decoder_pairs']:
+                files.append(args.out / 'decoder' / f's{rec["seed"]:06d}.npz')
+            ok = all(x.exists() and x.stat().st_size > 0 for x in files)
+        except (OSError, ValueError, KeyError):
+            ok = False
+        if ok:
+            done_seeds.add(int(f.stem[1:]))
+        else:
+            f.unlink()
+            bad_markers += 1
     failed_seeds = {int(f.stem[1:]) for f in (args.out / 'scenes').glob('s*.failed')}
-    shutil.rmtree(spool_root, ignore_errors=True)
+    spooled = []          # finished simulations of scenes that were not written yet
+    if spool_root.exists():
+        for d in sorted(spool_root.glob('s*')):
+            res = None
+            if (d / 'meta.pkl').exists() and int(d.name[1:]) not in done_seeds:
+                try:
+                    with open(d / 'meta.pkl', 'rb') as fh:
+                        res = pickle.load(fh)
+                except Exception:
+                    res = None
+            if res is None:
+                shutil.rmtree(d, ignore_errors=True)
+            else:
+                spooled.append(res)
     stale = [f for f in (args.out / 'episodes').glob('s*.npz') if int(f.name[1:7]) not in done_seeds]
     stale += [f for f in (args.out / 'decoder').glob('s*.npz') if int(f.name[1:7]) not in done_seeds]
     stale += list(args.out.glob('*.tmp*')) + list((args.out / 'decoder').glob('*.tmp*'))
     for f in stale:
         f.unlink()
-    if done_seeds or failed_seeds or stale:
+    if done_seeds or failed_seeds or stale or spooled or bad_markers:
         print(f'Resuming {args.out}: {len(done_seeds)} scenes complete, {len(failed_seeds)} failed seeds skipped, '
+              f'{len(spooled)} finished simulations reused from the spool, {bad_markers} incomplete markers and '
               f'{len(stale)} leftover files of incomplete scenes removed', flush=True)
+    spooled_seeds = {r['seed'] for r in spooled}
 
     target_n = args.scenes
     # Holdout / on-policy membership is decided per candidate seed index up front (deterministic, no need to
@@ -1171,7 +1334,7 @@ def main():
         i, s = 0, args.start_seed
         while True:
             if scene_split(s) == args.split:
-                if s not in done_seeds and s not in failed_seeds:
+                if s not in done_seeds and s not in failed_seeds and s not in spooled_seeds:
                     yield i, s
                 i += 1
             s += 1
@@ -1189,7 +1352,7 @@ def main():
         args.world_model, args.probe_holding, args.probe_contact, args.probe_count,
         pol_info['action_mean'], pol_info['action_std'], device=device,
     )
-    writer = SceneWriter(enc, args.out)
+    writer = SceneWriter(enc, args.out, args.resolution)
     agent = None  # closed-loop DF policy for on-policy prefixes, loaded on first use
 
     t0 = time.time()
@@ -1217,7 +1380,7 @@ def main():
                 return
             mem_wait_noted[0] = False
             i, s = next(seed_iter)
-            job = (s, args.resolution, args.every, args.modes, args.anchors_per_rollout, str(spool_root))
+            job = (i, s, args.every, args.modes, args.anchors_per_rollout, str(spool_root))
             inflight[pool.submit(collect_scene_worker, job)] = ('scene', (i, s))
 
     def complete(st):
@@ -1241,7 +1404,7 @@ def main():
                                       execute=4, n_steps=10)
         seed = st['base']['seed']
         try:
-            out = rollout_onpolicy_prefix(agent, seed, args.resolution)
+            out = rollout_onpolicy_prefix(agent, writer.scene_env(seed), seed, args.resolution)
         except Exception:
             print(f'  [warn] on-policy rollout {seed} raised:\n{traceback.format_exc()}', flush=True)
             out = None
@@ -1251,18 +1414,42 @@ def main():
         prefix, cand_snaps = out
         pre = writer.encode_prefix(prefix)
         del prefix
-        job = (seed, args.resolution, cand_snaps, st['base']['layout'], args.anchors_per_rollout)
+        job = (seed, cand_snaps, st['base']['ref'], args.anchors_per_rollout)
         inflight[pool.submit(solve_onpolicy_snaps_worker, job)] = ('onpol', dict(st=st, pre=pre, rng=rng))
+
+    def handle_scene(pool, res):
+        nonlocal accepted, n_failed
+        i_cand, seed = res['i_cand'], res['seed']
+        if not res['ok']:
+            n_failed += 1
+            _atomic_write_text(args.out / 'scenes' / f's{seed:06d}.failed', 'nominal reference failed')
+            return
+        if accepted >= target_n:
+            shutil.rmtree(res['spool'], ignore_errors=True)
+            return
+        accepted += 1
+        subset = 'val' if _stride_pick(i_cand, args.val_holdout_frac, 0.5) else 'train'
+        want_onpol = args.onpolicy_frac > 0 and _stride_pick(i_cand, args.onpolicy_frac, 0.6)
+        rng = np.random.default_rng([args.seed, seed, 31337])
+        st = writer.add_scene(res, subset, i_cand, dec_cap - (onpol_cap if want_onpol else 0), rng)
+        if want_onpol:
+            launch_onpolicy(pool, st, rng)
+        else:
+            complete(st)
 
     print(f'Collecting RRST counterfactual trajectories: {target_n - n_done} more {args.split} scenes '
           f'(target {target_n}, modes={args.modes}, workers={args.workers}) -> {args.out}', flush=True)
-    # Simulation workers: one native thread each (numpy/BLAS would otherwise start 24 threads per process).
+    # Simulation workers: one native thread each (numpy/BLAS would otherwise start 24 threads per process),
+    # and no GL at all (see the top of this module). This process already imported mujoco with EGL.
     for var in ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS', 'NUMEXPR_NUM_THREADS'):
         os.environ[var] = '1'
+    os.environ['RRST_SIM_WORKER'] = '1'
     ctx = mp.get_context('spawn')
     with ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=_init_worker,
-                             initargs=(ctx.Value('i', 0), gpus, args.nice),
+                             initargs=(args.nice,),
                              max_tasks_per_child=args.max_tasks_per_child) as pool:
+        for res in spooled:       # finished before the last interruption: encode, do not simulate again
+            handle_scene(pool, res)
         top_up(pool)
         while inflight or accepted < target_n:
             if not inflight:  # held back by the memory guard
@@ -1286,23 +1473,7 @@ def main():
                     continue
 
                 if kind == 'scene':
-                    i_cand, seed = info
-                    if not res['ok']:
-                        n_failed += 1
-                        _atomic_write_text(args.out / 'scenes' / f's{seed:06d}.failed', 'nominal reference failed')
-                        continue
-                    if accepted >= target_n:
-                        shutil.rmtree(res['spool'], ignore_errors=True)
-                        continue
-                    accepted += 1
-                    subset = 'val' if _stride_pick(i_cand, args.val_holdout_frac, 0.5) else 'train'
-                    want_onpol = args.onpolicy_frac > 0 and _stride_pick(i_cand, args.onpolicy_frac, 0.6)
-                    rng = np.random.default_rng([args.seed, seed, 31337])
-                    st = writer.add_scene(res, subset, i_cand, dec_cap - (onpol_cap if want_onpol else 0), rng)
-                    if want_onpol:
-                        launch_onpolicy(pool, st, rng)
-                    else:
-                        complete(st)
+                    handle_scene(pool, res)
                 else:
                     _, solved = res
                     if solved:

@@ -21,11 +21,15 @@ Empirical analysis of `e9` (`goal-fwd`, 900 episodes: `1.910 ± 0.037` / `1.944 
 | **A3** | Latent subgoal updates might reduce to linear addition/subtraction $g_j + (z_t - \hat{g}_t)$. | In `StackJEPA` (`ViT-Tiny` CLS + nonlinear MLP projector), $z_t - \hat{g}_t$ after placing box 2 off-center encodes only the tower shift (hand is retracted), **not** shifting the hand+box 3 in future `carry_end`; similarly, A/B swaps and 55 mm/85 mm height changes are nonlinear manifold jumps. | Implemented `RRSTUpdater`: `GRU_\theta` aggregates episode history into $r_t$, and a 3-layer Transformer $\Delta_\theta$ uses **self-attention across all $M$ subgoals** (for cross-stage swap propagation) and **cross-attention to `[z_0, z_t, r_t, residuals]`**. |
 | **A4** | Raw state-to-subgoal difference $z_t - g_m$ measures failure residual. | Mid-transition between $g_{m-1}$ and $g_m$, $z_t - g_m$ is dominated by normal unfinished tangential progress; feeding it directly as residual risks goal collapse toward $z_t$. | Stripped tangential progress via orthogonal segment projection $e_t^{\text{plan}} = z_t - \Pi_{[g_{m-1}^{(t-1)}, g_m^{(t-1)}]}(z_t)$, paired with 1-step world-model surprise $e_t^{\text{dyn}} = z_t - \hat{z}_{t|t-1}^{\text{WM}}$. Reused `_choose`'s rollout tensor (`_pred_queue`) so $e_t^{\text{dyn}}$ costs **zero extra world-model calls** and triggers **zero CUDA-graph recompilations** in `--engine vec`. |
 | **A5** | Recursive step-by-step updates $G^{(t)} = f(G^{(t-1)}, z_t)$ stay on the JEPA latent manifold over 359 plan steps. | Unanchored autoregressive updates over hundreds of steps can accumulate bias or collapse consecutive subgoals (`gap -> 0`). | Anchored transport on $G^{(0)}$ ($G^{(t)} = G^{(0)} + \gamma_t \Delta_\theta(G^{(0)}, G^{(t-1)}, \dots)$) with zero-initialized output head, vanish-at-zero envelope $\gamma_t$, frozen completed stages ($s_j < k_{\text{tower}}$), `gap` floored at `0.25 * median(gap_nom)`, and an explicit **fixed-point consistency loss** $\mathcal{L}_{\text{fp}}$ during $K$-step unrolled training. |
-| **A6** | `ScriptedStackPolicy(recovery=True)` can directly generate counterfactual ground-truth subgoals from arbitrary perturbed states. | Tested resuming `ScriptedStackPolicy` mid-episode: (1) starting in `clear` while a box is held in mid-air opens fingers and drops the box; (2) `env.score(window=21)` misses freshly placed towers; (3) EGL hangs on hybrid-GPU Linux without `MUJOCO_EGL_DEVICE_ID`. | Implemented `make_counterfactual_oracle()` using instantaneous `signals.tower()`, closed-finger mid-air continuation (`lift`/`transport`), upright-first ordering, live bounding-box clearance adaptation, snapshot-only rendering, and worker `MUJOCO_EGL_DEVICE_ID` binding. Enforced `--split train` (blocking `val` without `--allow-val`) for zero benchmark leakage. |
+| **A6** | `ScriptedStackPolicy(recovery=True)` can directly generate counterfactual ground-truth subgoals from arbitrary perturbed states. | Tested resuming `ScriptedStackPolicy` mid-episode: (1) starting in `clear` while a box is held in mid-air opens fingers and drops the box; (2) `env.score(window=21)` misses freshly placed towers; (3) EGL hangs on hybrid-GPU Linux without `MUJOCO_EGL_DEVICE_ID`. | Implemented `make_counterfactual_oracle()` using instantaneous `signals.tower()`, closed-finger mid-air continuation (`lift`/`transport`), upright-first ordering, live bounding-box clearance adaptation (tipped boxes only), and GPU-free simulation workers whose spooled MuJoCo states are rendered by the main process (see A9 for the label alignment). Enforced `--split train` (blocking `val` without `--allow-val`) for zero benchmark leakage. |
 | **A7** | Standard `goal_index` advancement suffices once $G^{(t)}$ is updated. | Even with updated `pre_grasp` latents, monotonic `self.index` cannot move backward if a box slips/drops after `catch_up` into a `HOLD` subgoal or if a tower partially collapses. | Added debounced bidirectional synchronization (`rrst_regress` / `rrst_sync`) in `_rrst_step()`: empty-hand `HOLD` stalls ($\ge 4$ blocks without `k_tower` gain) and tower collapses ($\ge 6$ hands-free blocks with `k_tower < stage_id[m]`) regress `self.index` to `stage_entry[k_tower]`. |
+| **A9** | Hand-written frame rules (pre-grasp at `h0-15`, carry over `[lift, lower]`, post-place over `[h1+12, end]`) align oracle frames with the every-80 nominal subgoals. | Identity test (oracle branched from **unperturbed** nominal states, every 40 steps): the v1 labels sat at $\lvert G^*-G^{(0)}\rvert = 0.52$ median nominal gaps, the same as every perturbation mode (0.53–0.59). So the targets measured the oracle/nominal mismatch, not the perturbation, and contradicted the $\Delta=0$ nominal anchors. The oracle also restarted in-progress actions (it re-grasped a just-released box that `structure()` does not yet count, reopened closing fingers, and climbed back out of a descent). | v2 labels: (1) piecewise-linear time warping between the controller's own phase boundaries (`_phase_timeline` / `_warp_slots`); the last subgoal maps to the moment the 4th box is counted; (2) the oracle resumes the in-progress phase (close / descend / lower / release, with age inferred from finger closure and wrist height); (3) frozen subgoals (`stage_id < k_start`) are not labelled. Identity test on 6 scenes / 211 anchors: mean 0.009–0.037 gaps, m* and masks 100% exact. True per-mode shifts are now visible: offset 0.10, swapped 0.22, slip_drop 0.07, compound 0.10, on-policy 0.08. |
 | **A8** | Uniform pixel L1 loss suffices to train `LatentRGBDecoder` ($D_\psi$). | In `128x256` frames, ~80% of pixels are static dark background/table; uniform L1 blurs small colored boxes and thin white fingers. | Weighted L1 + MSE by `1 + 3*(chroma > 0.12) + 2*(luma > 0.45) + 3*edge_mag` plus a `0.35` spatial-gradient L1 term, sharpening boxes, tower alignment, and hand fingers. |
 
 ### Smoke-Test Verification Summary
+> The `RRSTUpdater` numbers below were measured on **v1** labels (0.52-gap noise floor, see A9) and must be
+> re-measured on a v2 dataset (`schema: rrst-counterfactual-v2`).
+
 Verified end-to-end on branch `rrst` across all stages (`rrst_data` -> `rrst_decoder` -> `rrst_train` -> `evaluate` on both `--engine vec` and `--engine proc`):
 - **Counterfactual Oracle Recovery**: Verified live MuJoCo branch recovery across `swapped` (`6/6` 4-box completion), `slip_drop` (`5/6` settled / `6/6` 4-box touch), `offset` (`4/5` on standing partial towers), `compound`, and `onpolicy_df`.
 - **`RRSTUpdater` ($\text{GRU}_\theta + \Delta_\theta$)**: Even in a 300-step 5-scene smoke run evaluated on a scene-disjoint holdout scene, `RRSTUpdater` reduced counterfactual subgoal MSE by **`19.53%`** overall (`44.63%` on `pre_grasp`, `22.53%` on `carry_start`, `14.54%` on `carry_end`), improved `within_tau` hit rate (`0.574 -> 0.617`, `pre_grasp`: `0.348 -> 0.652`), showed a **`+7.8%`** ablation gain from `GRU_\theta` recurrent memory over `no_gru`, preserved nominal subgoals (`within_tau = 1.0`), and achieved **`6e-5` gaps** 5-step fixed-point drift.
@@ -39,7 +43,8 @@ Run all commands from the repository root using the `cis6280` Python environment
 
 ### Step 1: Collect Counterfactual RRST & Decoder Dataset (Train Split Only, Zero Val Leakage)
 ```bash
-python -m assignment.training.planning.rrst_data \
+systemd-run --user --scope -p MemoryMax=20G -p MemorySwapMax=0 \
+  nohup python -m assignment.training.planning.rrst_data \
     --out dataset/rrst/train-cf \
     --world-model checkpoints/stack-baseline/smwm-c3.pt \
     --policy checkpoints/stack-baseline/df-smwm-c1-sigma04.pt \
@@ -50,12 +55,24 @@ python -m assignment.training.planning.rrst_data \
     --onpolicy-frac 0.25 \
     --workers 12 \
     --gpus 0 \
-    --resume
+    --resume > dataset/rrst/train-cf.log 2>&1 &
 ```
-Simulation workers never import torch; each spools a rollout's frames to `<out>/_spool/` as soon as it is
-simulated, and the main process (the only CUDA context) encodes them, writes `episodes/` + `decoder/` and then the
-completion marker `scenes/s{seed}.json`. `--resume` skips completed scenes (re-running the identical command
-continues after a crash; a larger `--scenes` extends a finished dataset). New scenes are held back while system
+`systemd-run ... MemoryMax` confines an out-of-memory kill to this job (never the desktop), and `nohup` keeps the
+job alive when the terminal is closed; re-run the same command to continue.
+
+Simulation workers are physics only: no torch, and no GL at all (`MUJOCO_GL=disable` in worker processes, so an
+accidental render raises). Each worker reuses one env per scene and spools every rollout's MuJoCo **states**
+(~3 MB per scene) to `<out>/_spool/s{seed}/`, writing `meta.pkl` last. The main process (the only GL and CUDA
+context) renders the states, which matches live rendering to 0.004% of pixels (max one 8-bit level); encodes them; and writes `episodes/` +
+`decoder/`, fsync'ed, then the completion marker `scenes/s{seed}.json`, and only then deletes the spool.
+
+Do not run many EGL processes on a GPU that drives a display. On the Legion laptop the external monitor on
+the NVIDIA card went black under 12 EGL workers, and once the GPU's GSP firmware crashed (`journalctl -k | grep NVRM`).
+
+`--resume` skips completed scenes and drops markers whose files are missing or empty. It encodes finished
+simulations still in the spool instead of re-simulating them; partial ones are re-simulated (deterministic per
+seed). Re-running the identical command continues after a crash, and a larger `--scenes` extends a finished
+dataset. v1 datasets (old label scheme) are refused. New scenes are held back while system
 `MemAvailable` < `--min-free-gb` (4). `manifest.json`, `decoder_frames.u8` and `decoder_latents.npz` are assembled at
 the end, or at any time from the scenes completed so far with `--finalize-only`.
 
