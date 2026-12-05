@@ -222,6 +222,9 @@ def main():
         index = merge(args.out)
         print(json.dumps(dict(stage='merged', frames=index['frames'], keyframes=index['keyframes'],
                               episodes=len(index['episodes']))), flush=True)
+        from assignment.training.subgoal.policy_targets import build
+        build(args.out)   # clean_actions / action_mask / post_failure for policy training
+        print(json.dumps(dict(stage='policy_targets', out=str(args.out))), flush=True)
 
 
 if __name__ == '__main__':

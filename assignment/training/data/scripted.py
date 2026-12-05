@@ -13,12 +13,22 @@ from cube_pick.varied_boxes import VariedBoxController
 VARIATION = dict(speed=(.75, 1.25), grasp_offset_m=.004, extra_clearance_m=(0., .04), place_offset_m=.004)
 
 
+def resolve_target(target_placement, seed, policy_seed, n_objects=4):
+    """Intervention placement (1-based): an int, or 'any' = uniform over 1..n_objects drawn from the
+    per-episode policy seed (so the conditions of one scene get independent targets)."""
+    if target_placement in (None, ''):
+        return 2
+    if str(target_placement) == 'any':
+        return int(np.random.default_rng(np.random.SeedSequence([seed, policy_seed, 162029])).integers(1, n_objects+1))
+    return int(target_placement)
+
+
 class ScriptedStackPolicy(VariedBoxController):
     def __init__(self, env, mode='nominal', seed=0, recovery=False, variation=None,
-                 max_retries=3, max_object_retries=2, policy_seed=0, sweep=False):
+                 max_retries=3, max_object_retries=2, policy_seed=0, sweep=False, target_placement=2):
         # Intervention parameters follow the scene seed (paired with nominal);
-        # plan variation follows the per-episode policy seed.
-        super().__init__(env, mode, seed)
+        # plan variation and a random ('any') target placement follow the per-episode policy seed.
+        super().__init__(env, mode, seed, resolve_target(target_placement, seed, policy_seed, len(env.config.objects)))
         self.recovery, self.max_retries, self.max_object_retries = recovery, max_retries, max_object_retries
         self.retries = 0
         self.object_retries = Counter()

@@ -76,10 +76,11 @@ def observe_batch(agents, zs):
     return need
 
 
-def _integrate_prior(a0, x, z_ctx, size):
-    """agent.integrate_prior on a batch padded to `size` rows (fixed shapes for CUDA graphs)."""
+def _integrate_prior(a0, x, z_ctx, size, goal=None):
+    """agent.integrate_prior on a batch padded to `size` rows (fixed shapes for CUDA graphs).
+    goal: (rows, goal_dim) z-scored goals for a goal-conditioned policy, or None."""
     from assignment.training.planning.agent import integrate_prior
-    return integrate_prior(a0, _pad(x, size), _pad(z_ctx, size))[:len(x)]
+    return integrate_prior(a0, _pad(x, size), _pad(z_ctx, size), None if goal is None else _pad(goal, size))[:len(x)]
 
 
 def _predict(agents, n, blocks, size):
@@ -115,7 +116,8 @@ def plan_batch(agents, size):
         sub = [agents[i] for i in idx]
         noise = torch.cat([torch.randn(c, a0.generate, a0.policy.cfg.action_dim, device=a0.device,
                                        generator=a.generator) for a in sub])
-        blocks = _integrate_prior(a0, noise, torch.cat([a._policy_context(c) for a in sub]), size*c)
+        goal = torch.cat([a._policy_goal(c) for a in sub]) if a0.policy_goal else None
+        blocks = _integrate_prior(a0, noise, torch.cat([a._policy_context(c) for a in sub]), size*c, goal)
         pred = _predict(sub, c, blocks, size*c) if c > 1 else None
         for k, i in enumerate(idx):
             out[i] = agents[i]._choose(blocks[k*c:(k+1)*c], None if pred is None else pred[k*c:(k+1)*c])

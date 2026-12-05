@@ -10,6 +10,14 @@ Validation is by scene (labels.gen_split). Metrics, all in deployment mode (argm
                       next to nn_true for the true keyframe (inherent novelty of val scenes)
   flicker             predicted type changes while the true next keyframe stays the same, per frame
   tau_err             median |tau_hat - tau| in blocks
+Validation loss: the training loss on held-out scenes (dropout off), for the train/val curves.
+
+Several datasets: --data A B --weights 1 2 (sampling weight per dataset; default proportional to
+size). Finetune: --init checkpoints/keyframe/generator-v3/generator.pt (keeps its architecture,
+input normalization, kept types and gap2).
+Offline check of an existing generator on other data (no training): --init G --eval-only --data D
+--out DIR writes DIR/metrics.json and DIR/train.log with the same held-out metrics (val scenes of D).
+Logs: OUT/train.log (readable), OUT/tb (tensorboard --logdir OUT/tb), OUT/curves.png.
 """
 import argparse
 from dataclasses import asdict
@@ -22,8 +30,30 @@ import numpy as np
 import torch
 import torch.nn.functional as F
 
-from assignment.training.subgoal.generator import GeneratorConfig, SubgoalGenerator, save_generator
+from assignment.training.subgoal.generator import GeneratorConfig, SubgoalGenerator, load_generator, save_generator
 from assignment.training.subgoal.labels import FAILED_ATTEMPT, POST_FAILURE, TYPES
+from assignment.training.trainlog import TrainLogger
+
+ARRAYS = ('z', 'kf_type', 'kf_object', 'kf_flags', 'kf_episode', 'kf_step', 'kf_z')
+
+
+def load_datasets(paths):
+    """Concatenate render_encode-format datasets: (merged index, arrays, source id per episode)."""
+    index, arrays, source = dict(episodes=[]), {k: [] for k in ARRAYS}, []
+    frames = keyframes = episodes = 0
+    for i, path in enumerate(paths):
+        path = Path(path)
+        idx = json.loads((path/'index.json').read_text())
+        for e in idx['episodes']:
+            index['episodes'].append(dict(e, start=e['start']+frames, kf_start=e.get('kf_start', 0)+keyframes))
+            source.append(i)
+        for k in ARRAYS:
+            a = np.load(path/f'{k}.npy')
+            arrays[k].append(a+episodes if k == 'kf_episode' else a)
+        frames += len(arrays['z'][-1])
+        keyframes += len(arrays['kf_type'][-1])
+        episodes += len(idx['episodes'])
+    return index, {k: np.concatenate(v) for k, v in arrays.items()}, np.array(source)
 
 
 class Data:
@@ -31,10 +61,10 @@ class Data:
     (dropping types is a relabeling: frames then target the next *kept* keyframe), so no data
     re-collection is needed. next1/next2: the next and the following kept keyframe of the episode."""
 
-    def __init__(self, path, context, device, exclude=(), kept_types=None):
-        path = Path(path)
-        self.index = json.loads((path/'index.json').read_text())
-        load = lambda k: np.load(path/f'{k}.npy')
+    def __init__(self, paths, context, device, exclude=(), kept_types=None):
+        paths = [paths] if isinstance(paths, (str, Path)) else list(paths)
+        self.index, arrays, self.episode_source = load_datasets(paths)
+        load = arrays.__getitem__
         self.device = device
         z = load('z')
         F_ = len(z)
@@ -63,6 +93,7 @@ class Data:
         keep = np.array([not any(x in e['condition'] for x in exclude) for e in self.index['episodes']])
         rows = np.flatnonzero(ok1 & keep[episode])
         self.train_rows, self.val_rows = rows[~val[rows]], rows[val[rows]]
+        self.train_source = self.episode_source[episode[self.train_rows]]
         kf_val = val[np.array([self.index['episodes'][e]['start'] for e in kf_episode])] if K else np.zeros(0, bool)
         self.kf_train = np.flatnonzero(~kf_val)
         same = (kf_episode[1:] == kf_episode[:-1]) & ~kf_val[1:]
@@ -102,7 +133,7 @@ def loss_fn(model, b, gap2, failed_weight=.5):
                      tau2=.5*v*(out['log_tau2']-torch.log1p(b['tau2'])).square(),
                      goal2=v*(out['goal2']-b['goal2']).square().sum(-1)/gap2)
     total = sum((v*w).sum() for v in terms.values())/w.sum()
-    return total, {k: float(v.mean()) for k, v in terms.items()}
+    return total, {k: float(v.detach().mean()) for k, v in terms.items()}
 
 
 @torch.no_grad()
@@ -158,9 +189,31 @@ def evaluate(model, data, bank_size=50000):
     return report
 
 
+@torch.no_grad()
+def val_loss(model, data, failed_weight, rows=65536, seed=1234):
+    """Training loss on a fixed subset of held-out-scene frames (dropout off)."""
+    model.eval()
+    g = np.random.default_rng(seed)
+    pick = data.val_rows if len(data.val_rows) <= rows else g.choice(data.val_rows, rows, replace=False)
+    pick = torch.from_numpy(np.sort(pick)).to(data.device)
+    total, terms, n = 0., {}, 0
+    for i in range(0, len(pick), 16384):
+        r = pick[i:i+16384]
+        loss, t = loss_fn(model, data.batch(r), data.gap2, failed_weight)
+        total += float(loss)*len(r)
+        for k, v in t.items():
+            terms[k] = terms.get(k, 0.)+v*len(r)
+        n += len(r)
+    model.train()
+    return total/n, {k: v/n for k, v in terms.items()}
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--data', type=Path, required=True)
+    p.add_argument('--data', type=Path, nargs='+', required=True, help='One or more render_encode datasets')
+    p.add_argument('--weights', type=float, nargs='*', default=None,
+                   help='Sampling weight per --data dataset (default: proportional to its frames)')
+    p.add_argument('--init', type=Path, default=None, help='Finetune from this generator.pt')
     p.add_argument('--out', type=Path, required=True)
     p.add_argument('--context', type=int, default=3)
     p.add_argument('--width', type=int, default=1024)
@@ -172,6 +225,7 @@ def main():
     p.add_argument('--steps', type=int, default=20000)
     p.add_argument('--warmup', type=int, default=500)
     p.add_argument('--eval-every', type=int, default=2000)
+    p.add_argument('--log-every', type=int, default=200)
     p.add_argument('--failed-weight', type=float, default=.5,
                    help='Loss weight of targets in failed attempts (e.g. re-approaching an ungraspable box)')
     p.add_argument('--drop', nargs='*', default=[], choices=TYPES,
@@ -183,48 +237,98 @@ def main():
     p.add_argument('--world-model', default='checkpoints/stack-baseline/smwm-c3.pt',
                    help='Encoder the dataset latents came from (recorded in the checkpoint)')
     p.add_argument('--seed', type=int, default=0)
+    p.add_argument('--eval-only', action='store_true',
+                   help='With --init: only report the held-out metrics of that generator on --data (no training)')
     args = p.parse_args()
+    if args.eval_only and not args.init:
+        raise SystemExit('--eval-only needs --init')
     args.out.mkdir(parents=True, exist_ok=True)
     torch.manual_seed(args.seed)
     device = 'cuda'
-    kept = [t for t in TYPES if t not in args.drop]
-    data = Data(args.data, args.context, device, args.exclude, kept)
-    cfg = GeneratorConfig(context=args.context, width=args.width, depth=args.depth, dropout=args.dropout,
-                          latent_dim=data.z.shape[1], heads=args.heads, kept_types=tuple(kept))
-    model = SubgoalGenerator(cfg).to(device)
-    model.set_normalization(data.mean, data.std)
+    log = TrainLogger(args.out, args.steps, tensorboard=not args.eval_only)
+    init = None
+    if args.init:
+        init, init_info = load_generator(args.init, device)
+        kept = list(init.cfg.kept_types or TYPES)
+        log.info(f'finetuning {args.init} (kept types {kept}, context {init.cfg.context}, heads {init.cfg.heads})')
+    else:
+        kept = [t for t in TYPES if t not in args.drop]
+    context = init.cfg.context if init else args.context
+    data = Data(args.data, context, device, args.exclude, kept)
+    if init:
+        model = init.train()
+        data.gap2 = float(init_info['gap2'])   # keep the planner's distance unit
+    else:
+        cfg = GeneratorConfig(context=context, width=args.width, depth=args.depth, dropout=args.dropout,
+                              latent_dim=data.z.shape[1], heads=args.heads, kept_types=tuple(kept))
+        model = SubgoalGenerator(cfg).to(device)
+        model.set_normalization(data.mean, data.std)
     opt = torch.optim.AdamW(model.parameters(), args.lr, betas=(.9, .95), weight_decay=args.weight_decay)
     sched = torch.optim.lr_scheduler.LambdaLR(opt, lambda s: min(1, (s+1)/args.warmup)*.5*(1+math.cos(
         math.pi*min(1., s/args.steps))))
-    info = dict(args={k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+    info = dict(args={k: [str(x) for x in v] if isinstance(v, list) else str(v) if isinstance(v, Path) else v
+                      for k, v in vars(args).items()},
                 world_model=args.world_model, gap2=data.gap2, types=list(TYPES),
                 train_frames=len(data.train_rows), val_frames=len(data.val_rows))
-    print(json.dumps(dict(stage='start', **{k: v for k, v in info.items() if k != 'args'})), flush=True)
+    counts = np.bincount(data.train_source, minlength=len(args.data))
+    for i, path in enumerate(args.data):
+        log.info(f'data {i}: {path}  ({counts[i]:,} train frames)')
+    log.info(f'train frames {len(data.train_rows):,} | val frames {len(data.val_rows):,} | '
+             f'gap2 {data.gap2:.2f} | kept types {", ".join(kept)}')
+    if args.eval_only:
+        report = evaluate(model, data)
+        (args.out/'metrics.json').write_text(json.dumps(dict(report, generator=str(args.init),
+                                                             data=[str(d) for d in args.data]), indent=1))
+        log_report(log, f'held-out metrics of {args.init}:', report)
+        log.close()
+        return
     gen = torch.Generator(device).manual_seed(args.seed)
     train_rows = torch.from_numpy(data.train_rows).to(device)
-    log = open(args.out/'train-log.jsonl', 'a')
-    t0, running = time.time(), []
+    row_weights = None
+    if args.weights:
+        if len(args.weights) != len(args.data):
+            raise SystemExit('--weights needs one value per --data dataset')
+        w = np.asarray(args.weights, np.float64)[data.train_source]/np.maximum(counts[data.train_source], 1)
+        row_weights = torch.from_numpy(w/w.sum()).to(device, torch.float32)
+        log.info('sampling share per dataset: ' + ', '.join(f'{i}: {x:.0%}' for i, x in
+                                                              enumerate(np.asarray(args.weights)/sum(args.weights))))
+    running = []
     for step in range(1, args.steps+1):
-        rows = train_rows[torch.randint(len(train_rows), (args.batch,), device=device, generator=gen)]
-        loss, terms = loss_fn(model, data.batch(rows), data.gap2, args.failed_weight)
+        if row_weights is None:
+            pick = torch.randint(len(train_rows), (args.batch,), device=device, generator=gen)
+        else:
+            pick = torch.multinomial(row_weights, args.batch, replacement=True, generator=gen)
+        loss, terms = loss_fn(model, data.batch(train_rows[pick]), data.gap2, args.failed_weight)
         opt.zero_grad(set_to_none=True)
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(model.parameters(), 1.)
+        grad = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.))
         opt.step()
         sched.step()
-        running.append(terms)
+        running.append(dict(loss=float(loss), grad=grad, **terms))
+        if step % args.log_every == 0 or step == args.steps:
+            mean = {k: float(np.mean([r[k] for r in running])) for k in running[0]}
+            running = []
+            log.train(step, loss=mean.pop('loss'), lr=sched.get_last_lr()[0], grad=mean.pop('grad'), **mean)
         if step % args.eval_every == 0 or step == args.steps:
-            row = dict(step=step, **{k: float(np.mean([r[k] for r in running])) for k in running[0]},
-                       steps_per_s=len(running)/(time.time()-t0), eval=evaluate(model, data))
-            running, t0 = [], time.time()
-            print(json.dumps({k: v for k, v in row.items()} | dict(eval={k: v for k, v in row['eval'].items()
-                                                                         if not k.startswith('per_')})), flush=True)
-            log.write(json.dumps(row)+'\n')
-            log.flush()
+            vloss, vterms = val_loss(model, data, args.failed_weight)
+            r = evaluate(model, data)
+            log.val(step, loss=vloss, **vterms, type_acc=r['type_acc'], type_acc_post=r['type_acc_post'],
+                    goal_err_med=r['gap_med'], goal_err_post_med=r['gap_post_med'], retrieval=r['retrieval'],
+                    flicker=r['flicker'], **({'type2_acc': r['type2_acc']} if 'type2_acc' in r else {}))
     report = evaluate(model, data)
     save_generator(args.out/'generator.pt', model, dict(info, eval=report))
     (args.out/'metrics.json').write_text(json.dumps(report, indent=1))
-    print(json.dumps(dict(stage='done', **report), indent=1))
+    log_report(log, 'final held-out metrics:', report)
+    log.close()
+
+
+def log_report(log, title, report):
+    log.info(title)
+    for k, v in report.items():
+        if isinstance(v, dict):
+            log.info(f'  {k}: ' + ', '.join(f'{t} {x:.3f}' for t, x in v.items() if x is not None))
+        else:
+            log.info(f'  {k}: {v:.4f}' if isinstance(v, float) else f'  {k}: {v}')
 
 
 if __name__ == '__main__':

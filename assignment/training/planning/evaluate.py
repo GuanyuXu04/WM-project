@@ -195,7 +195,8 @@ def make_agent(kind, checkpoint, world_model, config, extra=None):
     key = (kind, checkpoint, world_model, json.dumps(config, sort_keys=True), json.dumps(extra, sort_keys=True))
     if key not in _worker:
         _worker.clear()
-        from assignment.training.planning.agent import GoalPlanningAgent, KeyframePlanningAgent, LatentPolicyAgent
+        from assignment.training.planning.agent import (ForwardGoalAgent, GoalPlanningAgent, KeyframePlanningAgent,
+                                                        LatentPolicyAgent)
         kwargs = dict(config)
         if world_model:
             kwargs.setdefault('world_model', world_model)
@@ -203,6 +204,8 @@ def make_agent(kind, checkpoint, world_model, config, extra=None):
             _worker[key] = LatentPolicyAgent(checkpoint, 'cuda', **kwargs)
         elif kind == 'goal':
             _worker[key] = GoalPlanningAgent(checkpoint, 'cuda', **kwargs)
+        elif kind == 'goal-fwd':
+            _worker[key] = ForwardGoalAgent(checkpoint, 'cuda', probe_holding=extra['probe_holding'], **kwargs)
         elif kind == 'keyframe':
             _worker[key] = KeyframePlanningAgent(checkpoint, 'cuda', subgoal=extra['subgoal'], bank=extra.get('bank'),
                                                  readout=extra.get('readout'), decoder=extra.get('decoder'), **kwargs)
@@ -224,7 +227,9 @@ def scene_goal_frames(path, seed):
     return d['sub_frames'][i, :d['sub_count'][i]], d['init_frames'][i]
 
 
+GOAL_KINDS = ('goal', 'goal-fwd')   # planners that follow the fixed every-80 subgoal images
 KIND_TEXT = dict(df='Policy only (no planning)', goal='Planner, fixed every-80 subgoals',
+                 **{'goal-fwd': 'Planner (goal-fwd), fixed every-80 subgoals'},
                  keyframe='Planner, generated keyframe subgoals')
 WARNING_TEXT = dict(unfamiliar_input='Unfamiliar scene: unlike any training frame',
                     implausible_goal='Subgoal unlike any real keyframe',
@@ -318,7 +323,7 @@ def diag_frame(renderer, kind, env, step, placed, goal_frames, record, history, 
         else:
             goal_view, goal_bar = blank, title_bar(2*size, 24, 'SUBGOAL  —  (no readout: pass --readout to see it)')
         decoded = record.get('decoded')
-    elif kind == 'goal' and goal_frames is not None:
+    elif kind in GOAL_KINDS and goal_frames is not None:
         from assignment.training.planning.diag import upscale
         index = min(record.get('goal_index', 0), len(goal_frames)-1)
         goal_view = upscale(goal_frames[index], size, 2*size)
@@ -374,7 +379,7 @@ class EpisodeEnv:
             # the closed loop amplifies); 2x is. Training data and the course baseline used the default.
             self.env.env.model.vis.quality.offsamples = int(self.diag['msaa'])
         self.renderer = DiagRenderer(self.env.env, self.diag['size']) if video else None
-        self.goal_frames = scene_goal_frames(goals, seed)[0] if video and kind == 'goal' else None
+        self.goal_frames = scene_goal_frames(goals, seed)[0] if video and kind in GOAL_KINDS else None
         # Full privileged object trajectory for the event labeler (env.history keeps only 31 rows).
         self.obj_rows = [{k: v for k, v in self.env.env.history[-1].items() if k.startswith('object_')}]
         self.sample_seed = sample_seed
@@ -461,7 +466,7 @@ WARNINGS = ('unfamiliar_input', 'implausible_goal', 'far_jump', 'unsure_phase')
 
 
 def reset_agent(agent, kind, goals, seed, episode_seed):
-    if kind == 'goal':
+    if kind in GOAL_KINDS:
         goal_frames, init_frame = scene_goal_frames(goals, seed)
         agent.reset(goal_frames, init_frame, episode_seed)
         return len(goal_frames)
@@ -479,8 +484,11 @@ def agent_fields(kind, agent, n_goals, blocks, block_log):
         path.parent.mkdir(parents=True, exist_ok=True)
         drop = ('limits',)
         path.write_text(''.join(json.dumps({k: v for k, v in b.items() if k not in drop})+'\n' for b in blocks))
-    if kind == 'goal':
-        return dict(goal_index=agent.index, goals=n_goals)
+    if kind in GOAL_KINDS:
+        out = dict(goal_index=agent.index, goals=n_goals)
+        if kind == 'goal-fwd':
+            out.update(switches=dict(agent.events))
+        return out
     if kind == 'keyframe' and blocks:
         n = len(blocks)
         return dict(type_hist=dict(Counter(b['type'] for b in blocks)),
@@ -668,7 +676,10 @@ def main():
                    help='Run directory: report.json, result.txt, run_config.json, video/ (and blocks/)')
     p.add_argument('--world-model', type=Path, default=None,
                    help="Optional world-model checkpoint path (overrides info['encoder'] in the policy checkpoint)")
-    p.add_argument('--kind', choices=('df', 'goal', 'keyframe'), default='df')
+    p.add_argument('--kind', choices=('df', 'goal', 'goal-fwd', 'keyframe'), default='df',
+                   help='goal-fwd: the e9 planner (forward scoring + holding probe) on the every-80 subgoals')
+    p.add_argument('--probe-holding', type=Path, default=Path('checkpoints/probe/holding-mlp-c1.pt'),
+                   help='Holding probe for --kind goal-fwd')
     p.add_argument('--generator', type=Path, default=None, help='Keyframe generator checkpoint (--kind keyframe)')
     p.add_argument('--bank', type=Path, default=None,
                    help='Reference bank from subgoal.bank (default: bank.npz next to --generator, if present)')
@@ -711,11 +722,13 @@ def main():
     engine = args.engine or ('proc' if args.kind == 'df' else 'vec')
     if not args.out_dir and not args.run_name:
         p.error('give --run-name NAME (-> planning_eval/NAME) or --out-dir DIR')
-    if args.kind == 'goal' and args.goals is None:
-        p.error('--kind goal requires --goals')
+    if args.kind in GOAL_KINDS and args.goals is None:
+        p.error(f'--kind {args.kind} requires --goals')
     if engine == 'vec' and args.kind == 'df':
         p.error('--engine vec supports the planners (--kind goal/keyframe); use --engine proc for --kind df')
     extra = None
+    if args.kind == 'goal-fwd':
+        extra = dict(probe_holding=str(args.probe_holding))
     if args.kind == 'keyframe':
         if args.generator is None:
             p.error('--kind keyframe requires --generator')
@@ -756,7 +769,7 @@ def main():
                                   scene_seeds=[seeds[0], seeds[-1]], extra=extra)
                 _write_atomic(out/'run_config.json', json.dumps(run_config, indent=2))
                 meta = dict(commit=commit, kind=args.kind, engine=engine, policy=str(checkpoint), world_model=wm,
-                            config=config, generator=extra and extra['subgoal'], bank=extra and extra['bank'],
+                            config=config, generator=extra and extra.get('subgoal'), bank=extra and extra.get('bank'),
                             goals=args.goals and str(args.goals), seeds=[seeds[0], seeds[-1]], task=task)
                 per_seed = {ss: [None]*len(seeds) for ss in args.sample_seeds}
                 if engine == 'vec':

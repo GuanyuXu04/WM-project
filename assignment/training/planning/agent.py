@@ -1,5 +1,6 @@
 """Closed-loop policy agent and goal-conditioned planning agent."""
 import contextlib
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
@@ -74,15 +75,21 @@ class LatentPolicyAgent:
         return self.queue.pop(0)
 
 
-def integrate_prior(agent, x, z_ctx):
+def integrate_prior(agent, x, z_ctx, goal=None):
     """Euler integration of the policy's rectified-flow ODE from noise x (DFPolicy.sample with lag=0),
     with the policy under autocast (the precision it was trained in). Shared by the planners' step() and
-    the batched evaluator (vec.py), so both engines run identical arithmetic."""
+    the batched evaluator (vec.py), so both engines run identical arithmetic.
+    goal: (n, goal_dim) z-scored goal latents for a goal-conditioned policy (None: unconditioned), with
+    classifier-free guidance weight agent.guidance."""
     h = x.size(1)
     for s in range(agent.n_steps):
         t_now, t_next = 1-s/agent.n_steps, 1-(s+1)/agent.n_steps
+        t = torch.full((len(x), h), t_now, device=x.device)
         with agent._autocast():
-            v = agent.policy(z_ctx, x, torch.full((len(x), h), t_now, device=x.device)).float()
+            if goal is None:
+                v = agent.policy(z_ctx, x, t).float()
+            else:
+                v = agent.policy.velocity(z_ctx, x, t, goal, agent.guidance).float()
         x = x+(t_next-t_now)*v
     return x
 
@@ -108,9 +115,16 @@ class GoalPlanningAgent(LatentPolicyAgent):
     sample + world-model rollout of the candidates; _choose(blocks, pred) -> chunk; act(chunk) -> block.
     """
 
-    def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, **kwargs):
+    def __init__(self, policy_path, device='cuda', candidates=16, tau=.25, policy_goal=False, guidance=1.,
+                 **kwargs):
+        """policy_goal: condition a goal-conditioned policy (goal_dim > 0) on the active subgoal
+        (self.goal: the every-80 subgoal g_m, or the generator's g1 for KeyframePlanningAgent);
+        guidance: its classifier-free guidance weight (1 = plain conditional sampling)."""
         super().__init__(policy_path, device, **kwargs)
         self.candidates, self.tau = candidates, tau
+        self.policy_goal, self.guidance = bool(policy_goal), float(guidance)
+        if self.policy_goal and not self.policy.cfg.goal_dim:
+            raise ValueError(f'policy_goal needs a goal-conditioned policy; {policy_path} has goal_dim 0')
         self.goals = None
 
     def reset(self, goal_frames=None, init_frame=None, seed=None):
@@ -156,12 +170,19 @@ class GoalPlanningAgent(LatentPolicyAgent):
         ctx = [self.history[0]]*(self.policy.cfg.context-len(self.history))+self.history
         return torch.stack(ctx)[None].expand(n, -1, -1)
 
+    def _policy_goal(self, n):
+        """(n, goal_dim) z-scored active subgoal for a goal-conditioned policy, or None."""
+        if not self.policy_goal or self.goal is None:
+            return None
+        return ((self.goal-self.z_mean)/self.z_std)[None].expand(n, -1)
+
     def _sample_prior(self, n):
         """n candidate chunks (n, generate, action_dim) from the diffusion policy."""
         if self.lag:  # pyramid schedule: the policy's own sampler (not supported by the vec engine)
-            return self.policy.sample(self._policy_context(n), self.generate, self.n_steps, self.lag, self.generator)
+            return self.policy.sample(self._policy_context(n), self.generate, self.n_steps, self.lag, self.generator,
+                                      goal=self._policy_goal(n), guidance=self.guidance)
         noise = torch.randn(n, self.generate, self.policy.cfg.action_dim, device=self.device, generator=self.generator)
-        return integrate_prior(self, noise, self._policy_context(n))
+        return integrate_prior(self, noise, self._policy_context(n), self._policy_goal(n))
 
     def _observe_state(self, z):
         self.frames = (self.frames+[z])[-self.encoder.cfg.context:]
@@ -216,6 +237,139 @@ class GoalPlanningAgent(LatentPolicyAgent):
             blocks = self._sample_prior(self.candidates)
             chunk = self._choose(blocks, self._predict(blocks) if self.candidates > 1 else None)
         return self.act(chunk)
+
+
+def _segment_ends(goal_hold):
+    """For each subgoal m, the last subgoal index of the current box's segment: its contiguous held
+    stretch (goal_hold True) plus the first post-place frame right after it."""
+    n = len(goal_hold)
+    ends = [n-1]*n
+    for m in range(n):
+        j = next((j for j in range(m, n) if goal_hold[j]), None)
+        if j is not None:
+            while j+1 < n and goal_hold[j+1]:
+                j += 1
+            ends[m] = min(j+1, n-1)
+    return ends
+
+
+class ForwardGoalAgent(GoalPlanningAgent):
+    """'goal-fwd' (the e9 planner), ported from the vec-eval branch (commit 02e88ae, recover=False path):
+    fixed every-80 subgoals with
+      * forward scoring: min over imagined steps k >= fwd_start and over a window {g_m, g_m+1} (bounded
+        by the box segment and the hand state) of ||z_hat_k - g_j||^2 / score_gap_j, plus
+        fwd_hold_weight * (p_hold(z_hat_k) - hold(g_j))^2, minus fwd_bonus * (j - m);
+      * holding-aware subgoal advance: the index moves on only when the hand state (debounced holding
+        probe) is consistent with the next subgoal; it catches up to the first carry subgoal when a box is
+        picked up, and may skip one subgoal within the segment.
+    Selection is identical to the original; its diagnostic logging (reach/select traces, stage terms) is
+    not ported. self.goal is the active subgoal g_m (policy_goal conditions the policy on it)."""
+
+    def __init__(self, policy_path, device='cuda', probe_holding='checkpoints/probe/holding-mlp-c1.pt',
+                 fwd_start=2, fwd_bonus=.05, fwd_hold_weight=1.5, **kwargs):
+        from assignment.training.planning.holding_probe import HoldingProbe
+        self.hold_probe = None
+        super().__init__(policy_path, device, **kwargs)
+        self.hold_probe = HoldingProbe(probe_holding, device)
+        self.fwd_start, self.fwd_bonus, self.fwd_hold_weight = fwd_start, fwd_bonus, fwd_hold_weight
+
+    def reset(self, goal_frames=None, init_frame=None, seed=None):
+        super().reset(goal_frames, init_frame, seed)
+        self.score_gap = self.goal_hold = self.goal_hold_t = self.seg_end = self._held = None
+        self._raw_held, self._rising, self._seg_held = [], False, False
+        self.events = Counter()
+        if self.goals is not None:
+            self.score_gap = self.gap.clamp(min=.25*self.gap.median().clamp(min=1e-6))
+            gh = (self.hold_probe.prob(self.goals[:, None]) >= self.hold_probe.threshold).tolist()
+            self.goal_hold = gh
+            self.goal_hold_t = torch.tensor(gh, device=self.goals.device, dtype=torch.float32)
+            self.seg_end = _segment_ends(gh)
+
+    def diag(self):
+        return dict(super().diag(), probe_held=self._held, **{f'n_{k}': v for k, v in self.events.items()})
+
+    def _update_held(self, z):
+        """Debounced holding state from the probe (2 consistent frames to switch)."""
+        prev = self._held
+        raw = bool(self.hold_probe.prob(z[None, None])[0] >= self.hold_probe.threshold)
+        hist = self._raw_held = (self._raw_held+[raw])[-2:]
+        if self._held is None:
+            self._held = raw
+        elif len(hist) == 2 and hist[0] == hist[1] != self._held:
+            self._held = hist[1]
+        self._rising = bool(self._held and prev is not None and not prev)
+        if self._held:
+            self._seg_held = True
+
+    def _set_index(self, new):
+        old_end = self.seg_end[self.index]
+        self.index = new
+        if self.seg_end[new] > old_end:
+            self._seg_held = bool(self._held)
+
+    def _can_advance(self, m, nxt, held):
+        gh = self.goal_hold
+        if gh[nxt] and not held:              # no carry subgoal without a box in hand
+            return False
+        if gh[m] and not gh[nxt] and held:    # do not leave the last carry subgoal while holding
+            return False
+        if gh[m] and not held and not self._seg_held:
+            return False
+        return True
+
+    def goal_index(self, z):
+        gh, last, held = self.goal_hold, len(self.goals)-1, bool(self._held)
+        if self._rising and not gh[self.index]:          # box just picked up: catch up to the carry subgoal
+            k = next((j for j in range(self.index+1, self.seg_end[self.index]+1) if gh[j]), None)
+            if k is not None:
+                self.events['catch_up'] += 1
+                self._set_index(k)
+        ratio = lambda j: float((z-self.goals[j]).square().sum()/self.gap[j])
+        while self.index < last:
+            m = self.index
+            if ratio(m) < self.tau and self._can_advance(m, m+1, held):
+                self.events['advance'] += 1
+                self._set_index(m+1)
+                continue
+            if m+1 <= self.seg_end[m] and ratio(m+1) < self.tau and self._can_advance(m, m+1, held):
+                self.events['skip'] += 1
+                self._set_index(m+1)
+                continue
+            break
+        return self.index
+
+    @torch.no_grad()
+    def observe(self, z):
+        if self.goals is None:
+            raise RuntimeError('Call agent.reset(goal_frames, init_frame) before step().')
+        self._observe_state(z)
+        self._update_held(z)
+        self.goal = self.goals[self.goal_index(z)]
+        return not self.queue
+
+    def _window(self):
+        m, gh = self.index, self.goal_hold
+        w = [m, m+1] if m+1 <= self.seg_end[m] else [m]
+        if self._held is not None and len(w) == 2:
+            if self._held:
+                if not gh[w[0]] and gh[w[1]]:      # box in hand: skip the pre-lift empty-hand frame
+                    w = [w[1]]
+            elif gh[w[0]] and not (self._seg_held and not gh[w[1]]):
+                w = [w[0]]                         # empty hand: never look past a carry frame
+        return torch.tensor(w, device=self.goals.device, dtype=torch.long)
+
+    def _score(self, pred):
+        idx = self._window()
+        h0 = min(self.fwd_start, pred.size(1)-1)
+        ph = pred[:, h0:]
+        d = (ph[:, :, None]-self.goals[idx][None, None]).square().sum(-1)/self.score_gap[idx]
+        if self.fwd_hold_weight:
+            p = self.hold_probe.prob_latents(ph)
+            d = d+self.fwd_hold_weight*(p[:, :, None]-self.goal_hold_t[idx][None, None]).square()
+        d = d-self.fwd_bonus*(idx-self.index).to(d.dtype)
+        per, when = d.min(1)
+        score, which = per.min(1)
+        return score, when.gather(1, which[:, None])[:, 0]+h0
 
 
 class KeyframePlanningAgent(GoalPlanningAgent):

@@ -1,7 +1,8 @@
 """Stage 1. Record stacking episodes in the v0.3 trajectory format.
 
 Conditions (scripted or BC): nominal | iid:SIGMA[-MAX] | ou:SIGMA[-MAX]:RHO, optionally
-suffixed with @MODE (VariedBoxController intervention), +recover and +vary.
+suffixed with @MODE[:K] (VariedBoxController intervention at placement K = 1..4, default 2, or
+K = any: uniform per episode), +recover and +vary. Example: 'nominal@weak_grip:any+recover'.
 Example:
   python -m assignment.training.data.collect --out bc-noise-4cube-20k --source bc \
     --checkpoints checkpoints/bc/step-050000.pt --execute 5 --stop-count 4 --max-steps 1795 \
@@ -37,8 +38,14 @@ def parse_condition(text):
         text, _, flag = text.rpartition('+')
         flags.add(flag)
     noise_text, _, mode = text.partition('@')
-    return name, dict(kind='scripted', mode=mode or 'nominal', recovery='recover' in flags,
-                      variation=('vary' in flags) or None, sweep='sweep' in flags), asdict(NoiseSpec.parse(noise_text))
+    mode, _, target = mode.partition(':')
+    if target and target != 'any' and not target.isdigit():
+        raise ValueError(f'Bad intervention placement in {name!r}: use @MODE:K (K=1..4) or @MODE:any')
+    policy = dict(kind='scripted', mode=mode or 'nominal', recovery='recover' in flags,
+                  variation=('vary' in flags) or None, sweep='sweep' in flags)
+    if target:
+        policy['target_placement'] = target if target == 'any' else int(target)
+    return name, policy, asdict(NoiseSpec.parse(noise_text))
 
 
 def slug(name):
@@ -179,13 +186,23 @@ def main():
     with ProcessPoolExecutor(args.workers, mp_context=ctx, initializer=init_worker,
                              initargs=(counter, args.gpus)) as pool:
         futures = [pool.submit(run_record, args.out, job, not args.no_render) for job in jobs]
+        print(f'collecting {len(jobs)} episodes with {args.workers} workers -> {args.out}', flush=True)
+        failed, last_print = 0, 0.
         for future in as_completed(futures):
             r = future.result()
             records.append(r)
+            failed += r['execution_status'] != 'ok'
             print(json.dumps(dict(stage='record', done=len(records), total=len(jobs), episode=r['episode_id'],
                                   outcome=r['outcome_class'],
                                   height=r['outcome'] and r['outcome']['final_stable_height_m'],
                                   seconds=round(r['timing']['total_s'], 1))), file=log, flush=True)
+            now = time.time()-start
+            if now-last_print >= 30 or len(records) == len(jobs):
+                last_print = now
+                eta = now/len(records)*(len(jobs)-len(records))
+                print(f'[{len(records):>{len(str(len(jobs)))}}/{len(jobs)}] {len(records)/len(jobs):6.1%} | '
+                      f'elapsed {now/60:5.1f} min | ETA {eta/60:5.1f} min | errors {failed} | '
+                      f'last {r["episode_id"]}: {r["outcome_class"]}', flush=True)
         records.sort(key=lambda r: r['episode_id'])
         collect_s = time.time()-start
         ok = [r for r in records if r['execution_status'] == 'ok']
@@ -193,9 +210,12 @@ def main():
         targets = ok[::step] if step else []
         validations = []
         t0 = time.time()
+        print(f'replay-validating {len(targets)} episodes ...', flush=True)
         for future in as_completed([pool.submit(run_validate, args.out, r) for r in targets]):
             validations.append(future.result())
         validate_s = time.time()-t0
+        print(f'validation: {sum(v["passed"] for v in validations)}/{len(validations)} passed '
+              f'({validate_s/60:.1f} min); writing manifest', flush=True)
     splits = {}
     for r in ok:
         splits.setdefault(scene_split(r['scene_seed']), []).append(r['episode_id'])

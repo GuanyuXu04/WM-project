@@ -4,7 +4,8 @@ Usage:
     python -m assignment.training.planning.compare REF RUN [RUN ...] [--level 0.95]
 
 Each RUN is a run name under planning_eval/, a run directory, or a report.json path. The first run
-is the reference; every other run is compared against it on mean max_placed (and placed>=k rates):
+is the reference; every other run is compared against it on mean max_placed (and placed>=k rates),
+or on another per-episode metric with --metric (final_count: boxes still stacked at the end; success):
 
   * per run: mean +- standard error and a t-distribution confidence interval;
   * vs. reference: difference with a Welch t CI and a permutation-test p-value, plus a paired
@@ -117,39 +118,43 @@ def main():
     p.add_argument('--target', type=int, default=4)
     p.add_argument('--perm', type=int, default=10000, help='permutations for p-values')
     p.add_argument('--mde', type=float, default=.2, help='difference you care to resolve (episodes needed)')
+    p.add_argument('--metric', default='max_placed', choices=['max_placed', 'final_count', 'success'],
+                   help='per-episode metric (default max_placed; placed>=k rates only for box counts)')
     args = p.parse_args()
 
     runs = [load(r) for r in args.runs]
+    metric = args.metric
+    ks = range(1, args.target + 1) if metric != 'success' else range(0)
     pct = f'{args.level:.0%}'
-    print(f'\nmetric: max_placed per episode;  CI = {pct} t-interval;  first run is the reference\n')
+    print(f'\nmetric: {metric} per episode;  CI = {pct} t-interval;  first run is the reference\n')
     head = (f'{"run":28s} {"status":>11s} {"n":>4s}  {"mean ± SE":>13s}  {pct + " CI":>15s}  '
-            + '  '.join(f'{">=" + str(k):>11s}' for k in range(1, args.target + 1)))
+            + '  '.join(f'{">=" + str(k):>11s}' for k in ks))
     print(head)
     print('-' * len(head))
     for r in runs:
-        x = np.array([e['max_placed'] for e in r['episodes']], float)
+        x = np.array([float(e[metric]) for e in r['episodes']], float)
         m, se = mean_se(x)
         lo, hi = t_ci(x, args.level)
         rates = []
-        for k in range(1, args.target + 1):
+        for k in ks:
             pk, sek = mean_se(x >= k)
             rates.append(f'{pk:.2f}±{sek:.2f}')
         print(f'{r["name"][:28]:28s} {r["status"]:>11s} {len(x):>4d}  {m:6.3f} ± {se:.3f}  '
               f'[{lo:5.2f}, {hi:5.2f}]  ' + '  '.join(f'{s:>11s}' for s in rates))
 
     ref = runs[0]
-    a = np.array([e['max_placed'] for e in ref['episodes']], float)
-    ref_by = {(e['scene_seed'], e['sample_seed']): e['max_placed'] for e in ref['episodes']}
+    a = np.array([float(e[metric]) for e in ref['episodes']], float)
+    ref_by = {(e['scene_seed'], e['sample_seed']): float(e[metric]) for e in ref['episodes']}
     if len(runs) > 1:
         print(f'\nvs reference {ref["name"]!r}:')
     for r in runs[1:]:
-        b = np.array([e['max_placed'] for e in r['episodes']], float)
+        b = np.array([float(e[metric]) for e in r['episodes']], float)
         d = b.mean() - a.mean()
         lo, hi, se_d = welch_diff_ci(a, b, args.level)
         pv = permutation_p(a, b, args.perm)
         print(f'  {r["name"]}:  Δmean {d:+.3f} ± {se_d:.3f}  {pct} CI [{lo:+.2f}, {hi:+.2f}]  p={pv:.3f}  '
               f'->  {verdict(lo, hi, pv, args.level)}')
-        pairs = [(ref_by[k], e['max_placed']) for e in r['episodes']
+        pairs = [(ref_by[k], float(e[metric])) for e in r['episodes']
                  if (k := (e['scene_seed'], e['sample_seed'])) in ref_by]
         if len(pairs) >= 5:
             pd = np.array([y - x for x, y in pairs], float)

@@ -62,7 +62,7 @@ def make_policy(env, spec, scene_seed, policy_seed):
         from assignment.training.data.scripted import ScriptedStackPolicy
         return ScriptedStackPolicy(env, spec.get('mode', 'nominal'), scene_seed, recovery=spec.get('recovery', False),
                                    variation=spec.get('variation'), policy_seed=policy_seed,
-                                   sweep=spec.get('sweep', False))
+                                   sweep=spec.get('sweep', False), target_placement=spec.get('target_placement', 2))
     if spec['kind'] == 'bc':
         from assignment.training.data.teacher import BCPolicy
         return BCPolicy(env, spec, policy_seed)
