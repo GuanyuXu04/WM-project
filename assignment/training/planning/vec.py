@@ -58,15 +58,22 @@ def encode_batch(agents, frames, size):
 
 
 @torch.no_grad()
-def observe_batch(agents, zs):
-    """agent.observe(z) for every agent (keyframe agents get their subgoals from one batched generator
-    call). Returns the indices of agents that need a new chunk."""
-    from assignment.training.planning.agent import KeyframePlanningAgent
-    subgoals = [None]*len(agents)
+def observe_batch(agents, zs, subgoals=None):
+    """agent.observe(z) for every agent (keyframe agents and subgoal-network agents get their subgoals from
+    one batched network call). subgoals: optional per-agent external subgoals (rule latents: dict(goal, goal2,
+    valid2, source)), used as given. Returns the indices of agents that need a new chunk."""
+    from assignment.training.planning.agent import ExternalSubgoalAgent, KeyframePlanningAgent
+    subgoals = list(subgoals) if subgoals is not None else [None]*len(agents)
     keyframe = [i for i, a in enumerate(agents) if isinstance(a, KeyframePlanningAgent)]
     if keyframe:
         out = KeyframePlanningAgent.predict_subgoals([agents[i] for i in keyframe], [zs[i] for i in keyframe])
         for i, sg in zip(keyframe, out):
+            subgoals[i] = sg
+    net = [i for i, a in enumerate(agents)
+           if isinstance(a, ExternalSubgoalAgent) and a.subgoal_net is not None and subgoals[i] is None]
+    if net:
+        out = ExternalSubgoalAgent.predict_subgoals([agents[i] for i in net], [zs[i] for i in net])
+        for i, sg in zip(net, out):
             subgoals[i] = sg
     need = []
     for i, (a, z) in enumerate(zip(agents, zs)):

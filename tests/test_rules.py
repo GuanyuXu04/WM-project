@@ -1,0 +1,271 @@
+"""Rule subgoaler: grasp profiles, classification on constructed privileged rows, composition.
+
+python -m unittest tests.test_rules
+"""
+from dataclasses import replace
+import unittest
+
+import numpy as np
+
+from assignment.training.subgoal.rules import (KEPT, POST_FAILURE, RECOVERY, Memory, Scene, classify, compose,
+                                               subgoal_specs)
+
+N = 4
+SEED = 200016
+
+
+def env_and_scene():
+    from cube_pick.varied_boxes import VariedBoxEnv
+    env = VariedBoxEnv(seed=SEED, resolution=64)
+    return env, Scene.from_env(env)
+
+
+class World:
+    """Constructed privileged rows: boxes upright at given centres, explicit contacts."""
+
+    def __init__(self, scene):
+        self.scene = scene
+        self.size = np.array([o.size for o in scene.objects])
+        self.pos = np.array([[-.17, -.15, 0], [-.17, .15, 0], [-.34, -.15, 0], [-.34, .15, 0]], float)
+        self.pos[:, 2] = self.size[:, 2]/2
+        self.contacts = np.zeros((N, N), np.int16)
+        self.support = np.zeros((N, N), bool)
+        self.hand = np.zeros(N, np.int16)
+        self.force = np.zeros((N, 6))
+        self.ground = np.zeros(N, np.int16)
+        self.free = np.zeros(N, bool)      # True: not resting on the table (stacked or in the hand)
+
+    def stack(self, upper, lower):
+        self.pos[upper, :2] = self.pos[lower, :2]
+        self.pos[upper, 2] = self.pos[lower, 2]+self.size[lower, 2]/2+self.size[upper, 2]/2
+        self.contacts[upper, lower] = self.contacts[lower, upper] = 1
+        self.support[lower, upper] = True
+        self.free[upper] = True
+
+    def to_zone(self, i):
+        self.pos[i, :2] = self.scene.goal
+
+    def grip(self, i, lifted_to=None):
+        self.hand[i] = 6
+        self.force[i, :3] = 1.     # thumb, index, middle press the box
+        if lifted_to is not None:
+            self.pos[i, 2] = lifted_to
+            self.free[i] = True
+
+    def release(self, i):
+        self.hand[i] = 0
+        self.force[i] = 0
+
+    def row(self):
+        pose = np.zeros((N, 7))
+        pose[:, :3] = self.pos
+        pose[:, 3] = 1
+        bounds = np.stack([self.pos-self.size/2, self.pos+self.size/2], 1)
+        on_table = ~self.free & (self.ground == 0)
+        return dict(object_pose=pose, object_velocity=np.zeros((N, 6)), object_bounds=bounds,
+                    object_contacts=self.contacts.copy(), object_table_contacts=on_table.astype(np.int16),
+                    object_ground_contacts=self.ground.copy(), object_hand_contacts=self.hand.copy(),
+                    object_hand_normal_force=self.force.copy(), object_support=self.support.copy(),
+                    object_table_support=on_table.copy())
+
+    def rows(self, n=31):
+        r = self.row()
+        return [r]*n
+
+
+def qpos_with(scene, wrist, fingers=None):
+    q = np.zeros(53)
+    q[scene.qids[:3]] = wrist
+    q[scene.qids[3:]] = scene.profiles[0]['open'] if fingers is None else fingers
+    return q
+
+
+HIGH = np.array([-.30, 0., .40])      # wrist far above everything
+
+
+class GraspProfile(unittest.TestCase):
+    def test_matches_varied_box_controller_for_all_box_specs(self):
+        from cube_pick.mixed_stacking import ObjectSpec
+        from cube_pick.varied_boxes import VariedBoxController, VariedBoxEnv
+        from assignment.training.subgoal.grasp_postures import grasp_profile
+        env = VariedBoxEnv(seed=SEED, resolution=64)
+        base = env.config
+        try:
+            for edge in (.050, .055, .060):
+                for height in (.055, .085):
+                    for material in ('blue', 'orange', 'purple'):
+                        spec = ObjectSpec('cube' if edge == height else 'cuboid', (edge, edge, height), material,
+                                          base.objects[0].xy)
+                        env.config = replace(base, objects=[spec]+list(base.objects[1:]))
+                        ctrl = VariedBoxController(env)
+                        ctrl.cursor = ctrl.order.index(0)
+                        ctrl.select(env)
+                        got = grasp_profile(env, 0)
+                        for key, ref in (('center', ctrl.center), ('open', ctrl.open), ('closed', ctrl.closed)):
+                            np.testing.assert_allclose(got[key], ref, atol=1e-12, err_msg=f'{edge} {height} {material} {key}')
+        finally:
+            env.config = base
+            env.close()
+
+
+class Classify(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.env, cls.scene = env_and_scene()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.close()
+
+    def decide(self, world, wrist=HIGH, fingers=None, memory=None):
+        memory = memory if memory is not None else Memory()
+        return classify(world.rows(), qpos_with(self.scene, wrist, fingers), self.scene, memory)[0], memory
+
+    def test_order_is_short_then_heavy(self):
+        objs = self.scene.objects
+        self.assertEqual(self.scene.order, sorted(range(N), key=lambda i: (objs[i].size[2], -objs[i].mass)))
+        d, _ = self.decide(World(self.scene))
+        self.assertEqual((d.type1, d.box1), ('pre_descend', self.scene.order[0]))
+        self.assertEqual((d.type2, d.box2, d.valid2), ('pre_close', self.scene.order[0], True))
+
+    def test_approach_phases_from_hand_position(self):
+        w, b = World(self.scene), self.scene.order[0]
+        p = w.pos[b]
+        above = np.r_[p[:2], self.scene.clearance(b, 0.)]-self.scene.offset(b)
+        self.assertEqual(self.decide(w, above)[0].type1, 'pre_close')
+        at_grasp = p-self.scene.box_offset(b, 'pre_close')
+        self.assertEqual(self.decide(w, at_grasp)[0].type1, 'pre_lift')
+
+    def test_carry_phases_and_no_release_before_support(self):
+        w, s = World(self.scene), self.scene
+        a, b = s.order[0], s.order[1]
+        w.to_zone(a)
+        clearance = s.clearance(b, w.size[a, 2])
+        w.grip(b, lifted_to=w.pos[b, 2]+.03)
+        self.assertEqual(self.decide(w)[0].type1, 'pre_transport')
+        w.pos[b, 2] = clearance
+        self.assertEqual(self.decide(w)[0].type1, 'pre_lower')
+        w.pos[b, :2] = w.pos[a, :2]+.005
+        w.pos[b, 2] = w.size[a, 2]+w.size[b, 2]/2+.02       # hovering 2 cm above the base: not touching
+        d, _ = self.decide(w)
+        self.assertEqual((d.type1, d.type2), ('pre_release', 'pre_retreat'))
+        w.stack(b, a)                                         # now resting on it, still gripped
+        self.assertEqual(self.decide(w)[0].type1, 'pre_retreat')
+
+    def test_drop_is_detected_and_box_regrasped(self):
+        w, s = World(self.scene), self.scene
+        b = s.order[0]
+        memory = Memory()
+        w.grip(b, lifted_to=s.clearance(b, 0.))
+        w.pos[b, :2] = (0., -.05)
+        for _ in range(2):
+            d, memory = self.decide(w, memory=memory)
+        self.assertEqual(d.type1, 'pre_lower')
+        w.release(b)                                           # slips out and lands on the table
+        w.free[b] = False
+        w.pos[b, 2] = w.size[b, 2]/2
+        d1, memory = self.decide(w, memory=memory)
+        self.assertIn('drop', [e['event'] for e in d1.events])
+        self.assertEqual(d1.type1, 'pre_lower')                # backward transitions wait one more block
+        d2, memory = self.decide(w, memory=memory)
+        self.assertEqual((d2.type1, d2.box1), ('pre_descend', b))
+        self.assertTrue(d2.flags & POST_FAILURE and d2.flags & RECOVERY)
+
+    def test_collapse_reorders_and_ground_box_is_skipped(self):
+        w, s = World(self.scene), self.scene
+        a, b, c, d_ = s.order
+        w.to_zone(a)
+        w.stack(b, a)
+        memory = Memory()
+        d, memory = self.decide(w, memory=memory)
+        self.assertEqual((d.type1, d.box1), ('pre_descend', c))
+        # b falls off the tower onto the table next to it
+        w.contacts[:] = 0
+        w.support[:] = False
+        w.free[b] = False
+        w.pos[b] = (w.pos[a, 0]+.12, w.pos[a, 1], w.size[b, 2]/2)
+        w.ground[c] = 1                                        # and c is on the ground
+        d, memory = self.decide(w, memory=memory)
+        self.assertIn('collapse', [e['event'] for e in d.events])
+        self.assertIn('lost', [e['event'] for e in d.events])
+        d, memory = self.decide(w, memory=memory)
+        self.assertEqual((d.type1, d.box1), ('pre_descend', b))
+        # with b back on the tower the next box is d_, never the grounded c
+        w.stack(b, a)
+        for _ in range(2):
+            d, memory = self.decide(w, memory=memory)
+        self.assertEqual((d.type1, d.box1), ('pre_descend', d_))
+
+    def test_misplaced_box_is_regrasped_after_settling(self):
+        w, s = World(self.scene), self.scene
+        a, b = s.order[0], s.order[1]
+        w.to_zone(a)
+        w.stack(b, a)
+        w.support[a, b] = False                                # resting crooked: contact without upward support
+        w.pos[b, :2] += .02
+        rows = [dict(w.row(), object_hand_contacts=np.eye(N, dtype=np.int16)[b]*3)]*10 + [w.row()]*21
+        memory = Memory()
+        d, _ = classify(rows[:15], qpos_with(s, HIGH), s, memory)
+        self.assertNotEqual(d.box1, b)                         # pending: hand left it < 20 steps ago
+        d, _ = classify(rows, qpos_with(s, HIGH), s, memory)
+        self.assertIn('misplaced', [e['event'] for e in d.events])
+        d, _ = classify(rows, qpos_with(s, HIGH), s, memory)
+        self.assertEqual((d.type1, d.box1), ('pre_descend', b))
+
+    def test_done_when_all_placed(self):
+        w, s = World(self.scene), self.scene
+        o = s.order
+        w.to_zone(o[0])
+        w.stack(o[1], o[0])
+        w.stack(o[2], o[1])
+        w.stack(o[3], o[2])
+        d, _ = self.decide(w)
+        self.assertEqual((d.type1, d.box1, d.valid2), ('pre_return', o[3], False))
+        self.assertEqual(d.rule, 'done')
+
+    def test_backward_transition_needs_two_blocks(self):
+        w, s = World(self.scene), self.scene
+        b = s.order[0]
+        memory = Memory()
+        at_grasp = w.pos[b]-s.box_offset(b, 'pre_close')
+        self.assertEqual(self.decide(w, at_grasp, memory=memory)[0].type1, 'pre_lift')
+        self.assertEqual(self.decide(w, HIGH, memory=memory)[0].type1, 'pre_lift')
+        self.assertEqual(self.decide(w, HIGH, memory=memory)[0].type1, 'pre_descend')
+
+    def test_types_are_the_kept_labels(self):
+        from assignment.training.subgoal.labels import TYPES
+        self.assertEqual(len(KEPT), 8)
+        self.assertTrue(set(KEPT) <= set(TYPES))
+        self.assertNotIn('mid_transport', KEPT)
+
+
+class Compose(unittest.TestCase):
+    def test_no_edit_reproduces_kinematics_and_live_state_is_untouched(self):
+        import mujoco
+        env, scene = env_and_scene()
+        try:
+            for _ in range(5):
+                env.step(np.zeros(25, np.float32))
+            live_qpos, live_xpos = env.data.qpos.copy(), env.data.xpos.copy()
+            scratch = mujoco.MjData(env.model)
+            compose(scratch, env.model, env.data, None, scene)
+            np.testing.assert_array_equal(scratch.xpos, env.data.xpos)
+            np.testing.assert_array_equal(scratch.geom_xpos, env.data.geom_xpos)
+            w = World(scene)
+            w.grip(scene.order[0], lifted_to=.15)
+            rows = [dict(env.history[-1], **{k: v for k, v in w.row().items()})]*31
+            d, state = classify(rows, env.data.qpos, scene, Memory())
+            spec = subgoal_specs(d, state, scene)[0]
+            compose(scratch, env.model, env.data, spec, scene)
+            np.testing.assert_allclose(scratch.qpos[scene.qids[:3]], spec.wrist)
+            for b, pos, quat in spec.moves:
+                q = scene.object_qids[b]
+                np.testing.assert_allclose(scratch.qpos[q:q+3], pos)
+            np.testing.assert_array_equal(env.data.qpos, live_qpos)
+            np.testing.assert_array_equal(env.data.xpos, live_xpos)
+        finally:
+            env.close()
+
+
+if __name__ == '__main__':
+    unittest.main()

@@ -61,6 +61,16 @@ def summarize(results, target):
                             if any(r['success'] for r in results) else None),
         ground_fall_episodes=sum(r['ground_falls'] > 0 for r in results)/n,
         event_totals=total_events(results))
+    ruled = [r for r in results if 'rule' in r]
+    if ruled:
+        from assignment.training.subgoal.rules import EVENTS as RULE_EVENTS
+        out['rule_events'] = {k: int(sum(r['rule']['events'][k] for r in ruled)) for k in RULE_EVENTS}
+    dist = [r['rule_dist'] for r in results if r.get('rule_dist', {}).get('n')]
+    if dist:
+        n_blocks = sum(d['n'] for d in dist)
+        out['rule_dist'] = dict(blocks=n_blocks, mean=sum(d['mean']*d['n'] for d in dist)/n_blocks,
+                                median_of_episodes=float(np.median([d['median'] for d in dist])),
+                                within_reach=sum(d['within_reach']*d['n'] for d in dist)/n_blocks)
     keyframe = [r for r in results if 'warning_frac' in r]
     if keyframe:
         out['keyframe'] = dict(
@@ -113,6 +123,12 @@ def result_text(per_seed, target, status):
         text += ('\nKeyframe generator warnings (share of blocks): any={:.3f}  '.format(k['any_warning_frac'])
                  + '  '.join(f'{w}={v:.3f}' for w, v in k['warning_frac'].items())
                  + f"\n  type flips per episode={k['flicker_blocks_per_episode']:.2f}  mean confidence={k['mean_confidence']:.3f}\n")
+    if 'rule_events' in overall:
+        text += '\nRule subgoaler events (totals): '+'  '.join(f'{k}={v}' for k, v in overall['rule_events'].items())+'\n'
+    if 'rule_dist' in overall:
+        d = overall['rule_dist']
+        text += (f"Driving subgoal vs rule g1 (squared L2 / gap2): mean {d['mean']:.3f}  median of episodes "
+                 f"{d['median_of_episodes']:.3f}  share < 0.25 {d['within_reach']:.3f}  ({d['blocks']} blocks)\n")
     text += ('\nmean_box = mean max placed (±SE / 95% CI: t-interval of the mean); final_box = mean placed at the end.\n'
              'Two runs differ only if their difference is resolved: python -m assignment.training.planning.compare RUN_A RUN_B\n'
              'Event columns: cumulative signals.events() counts over all episodes of that row.\n')
@@ -195,8 +211,8 @@ def make_agent(kind, checkpoint, world_model, config, extra=None):
     key = (kind, checkpoint, world_model, json.dumps(config, sort_keys=True), json.dumps(extra, sort_keys=True))
     if key not in _worker:
         _worker.clear()
-        from assignment.training.planning.agent import (ForwardGoalAgent, GoalPlanningAgent, KeyframePlanningAgent,
-                                                        LatentPolicyAgent)
+        from assignment.training.planning.agent import (ExternalSubgoalAgent, ForwardGoalAgent, GoalPlanningAgent,
+                                                        KeyframePlanningAgent, LatentPolicyAgent)
         kwargs = dict(config)
         if world_model:
             kwargs.setdefault('world_model', world_model)
@@ -209,6 +225,8 @@ def make_agent(kind, checkpoint, world_model, config, extra=None):
         elif kind == 'keyframe':
             _worker[key] = KeyframePlanningAgent(checkpoint, 'cuda', subgoal=extra['subgoal'], bank=extra.get('bank'),
                                                  readout=extra.get('readout'), decoder=extra.get('decoder'), **kwargs)
+        elif kind in RULE_KINDS:
+            _worker[key] = ExternalSubgoalAgent(checkpoint, 'cuda', subgoal=(extra or {}).get('subgoal_net'), **kwargs)
         else:
             raise ValueError(kind)
     return _worker[key]
@@ -228,9 +246,11 @@ def scene_goal_frames(path, seed):
 
 
 GOAL_KINDS = ('goal', 'goal-fwd')   # planners that follow the fixed every-80 subgoal images
+RULE_KINDS = ('rule', 'subgoal')    # closed-loop (g1, g2) subgoals: privileged rules / subgoal network
 KIND_TEXT = dict(df='Policy only (no planning)', goal='Planner, fixed every-80 subgoals',
                  **{'goal-fwd': 'Planner (goal-fwd), fixed every-80 subgoals'},
-                 keyframe='Planner, generated keyframe subgoals')
+                 keyframe='Planner, generated keyframe subgoals', rule='Planner, privileged rule subgoals (oracle)',
+                 subgoal='Planner, closed-loop subgoal network')
 WARNING_TEXT = dict(unfamiliar_input='Unfamiliar scene: unlike any training frame',
                     implausible_goal='Subgoal unlike any real keyframe',
                     far_jump='Subgoal unusually far from the current state',
@@ -273,13 +293,14 @@ def type_strip(width, height, history, horizon, now):
     return strip
 
 
-def diag_frame(renderer, kind, env, step, placed, goal_frames, record, history, horizon, title):
+def diag_frame(renderer, kind, env, step, placed, goal_frames, record, history, horizon, title, rule_view=None):
     """Diagnostic video frame: camera views on the left (no text on them), text in a panel on the right.
 
     Keyframe planner: the SUBGOAL row re-renders *this* scene with the hand (and a held box) placed where
     the readout of the generated subgoal puts it, so nothing but the subgoal's physical content changes;
     a marker on the live view shows the subgoal's grasp point. The panel also shows the decoder's images
-    of the current latent and of the subgoal (generic colours: the latent keeps little appearance)."""
+    of the current latent and of the subgoal (generic colours: the latent keeps little appearance).
+    Rule labels (kind rule, or --rule-labels): rule_view is the synthesized g1 keyframe at video resolution."""
     from PIL import Image
     from assignment.training.planning.diag import border, text_panel, title_bar
     from assignment.training.subgoal.playback import GENERIC_TEXT, LEGEND, PALETTE, PANEL_WIDTH, config_box_names
@@ -323,6 +344,24 @@ def diag_frame(renderer, kind, env, step, placed, goal_frames, record, history, 
         else:
             goal_view, goal_bar = blank, title_bar(2*size, 24, 'SUBGOAL  —  (no readout: pass --readout to see it)')
         decoded = record.get('decoded')
+    elif rule_view is not None and record.get('rule'):
+        from assignment.training.subgoal.rules import TID
+        rule = record['rule']
+        color = tuple(int(c) for c in PALETTE[TID[rule['type1']]])
+        what = GENERIC_TEXT[TID[rule['type1']]]
+        box = names[rule['box1']] if 0 <= rule['box1'] < len(names) else '?'
+        source = 'the rule subgoal drives the planner' if kind == 'rule' else 'rule label (not driving)'
+        goal_view = rule_view
+        goal_bar = title_bar(2*size, 24, f"SUBGOAL  —  rule g1 synthesized: {rule['type1']} ({box})", color)
+        items += [('heading', 'RULE SUBGOAL (privileged)', color), ('strong', what[0].upper()+what[1:], color),
+                  ('muted', f"{source}  ·  rule: {rule['rule']}")]
+        if rule.get('valid2'):
+            items.append(('body', f"then: {GENERIC_TEXT[TID[rule['type2']]]} ({names[rule['box2']]})",
+                          tuple(int(c) for c in PALETTE[TID[rule['type2']]])))
+        if 'rule_d1' in record:
+            items.append(('muted', f"driving subgoal vs rule g1: {record['rule_d1']:.3f} gap2"))
+        if rule.get('events'):
+            items += [('alert', f"event: {e['event']} ({names[e['box']]})") for e in rule['events']]
     elif kind in GOAL_KINDS and goal_frames is not None:
         from assignment.training.planning.diag import upscale
         index = min(record.get('goal_index', 0), len(goal_frames)-1)
@@ -332,7 +371,7 @@ def diag_frame(renderer, kind, env, step, placed, goal_frames, record, history, 
     else:
         goal_view, goal_bar = blank, title_bar(2*size, 24, 'SUBGOAL  —  none (policy only)')
     if 'best' in record:
-        unit = 'keyframe gaps' if kind == 'keyframe' else 'latent units'
+        unit = 'keyframe gaps' if kind in ('keyframe',)+RULE_KINDS else 'latent units'
         target = (f" (reaches subgoal {record['best_target']})" if record.get('best_target', 1) > 1 else '')
         items += [('heading', 'PLANNER (16 imagined candidates)'),
                   ('body', f"best score {record['best']:.3f} {unit} at imagined step {record.get('best_step', 16)} of 16"
@@ -345,7 +384,7 @@ def diag_frame(renderer, kind, env, step, placed, goal_frames, record, history, 
     legend = text_panel(PANEL_WIDTH, 156, [
         ('heading', 'STRIP: subgoal type per block (red = warning)'),
         ('swatches', [(tuple(int(c) for c in PALETTE[i]), n) for i, n in enumerate(LEGEND)], 2)]) \
-        if kind == 'keyframe' else text_panel(PANEL_WIDTH, 156, [])
+        if kind == 'keyframe' or rule_view is not None else text_panel(PANEL_WIDTH, 156, [])
     blocks = []
     if decoded is not None:
         half = PANEL_WIDTH//2
@@ -363,7 +402,12 @@ class EpisodeEnv:
 
     observe() -> (frame, truth) at every block boundary; act(block, record) runs the block's STRIDE
     control steps (record = truth + agent.diag(), used for the video); result() closes the env,
-    writes the video and returns the env-side fields of the episode record."""
+    writes the video and returns the env-side fields of the episode record.
+
+    With rule labels (diag['rules']: kind rule or --rule-labels) a RuleSubgoaler labels every block:
+    truth['rule'] holds its record, and goal_images() returns the synthesized (g1, g2) frames
+    (2, 128, 256, 3) when they changed since the last call (else None). Rendering them never touches the
+    live state (bit-identical episodes under --msaa 2)."""
 
     def __init__(self, kind, seed, sample_seed, task_kwargs, resolution, video=None, diag=None, goals=None):
         from assignment.training.data.task import StackTaskEnv, TaskConfig
@@ -379,6 +423,11 @@ class EpisodeEnv:
             # the closed loop amplifies); 2x is. Training data and the course baseline used the default.
             self.env.env.model.vis.quality.offsamples = int(self.diag['msaa'])
         self.renderer = DiagRenderer(self.env.env, self.diag['size']) if video else None
+        self.subgoaler = None
+        if self.diag.get('rules'):
+            from assignment.training.subgoal.rules import RuleSubgoaler
+            self.subgoaler = RuleSubgoaler(self.env.env, self.env.goal, self.env.half,
+                                           postures=_postures(self.diag.get('postures')))
         self.goal_frames = scene_goal_frames(goals, seed)[0] if video and kind in GOAL_KINDS else None
         # Full privileged object trajectory for the event labeler (env.history keeps only 31 rows).
         self.obj_rows = [{k: v for k, v in self.env.env.history[-1].items() if k.startswith('object_')}]
@@ -406,7 +455,20 @@ class EpisodeEnv:
         # Privileged positions for the block log (subgoal analysis); never seen by the agent.
         where = dict(hand=np.round(hand_point(env), 4).tolist(), boxes=np.round(row['object_bounds'].mean(1), 4).tolist(),
                      tower=[int(i) for i in np.flatnonzero(members)], goal_zone=np.round(self.env.goal, 4).tolist())
-        return frame, dict(step=self.step_i, placed=int(self.info.get('placed', 0)), **truth(env), **where)
+        out = dict(step=self.step_i, placed=int(self.info.get('placed', 0)), **truth(env), **where)
+        if self.subgoaler is not None:
+            out['rule'] = self.subgoaler.update(self.step_i)
+        return frame, out
+
+    def goal_images(self):
+        """Synthesized rule (g1, g2) frames (2, 128, 256, 3) if they changed since the last call, else None."""
+        return None if self.subgoaler is None else self.subgoaler.take_images()
+
+    def latent_fields(self):
+        """Per-block extras for --save-latents (qpos), or None."""
+        if not self.diag.get('save_latents'):
+            return None
+        return dict(qpos=self.env.env.data.qpos.astype(np.float32).copy())
 
     def act(self, block, record=None):
         """Run one block (STRIDE control steps, fewer on termination). Returns done."""
@@ -414,15 +476,22 @@ class EpisodeEnv:
         from assignment.training.data.signals import row_hand_parts, row_lifted
         from assignment.training.planning.diag import truth
         env, record = self.env, record or {}
+        rule_view = None
         if self.video:
-            self.history.append((self.step_i, record.get('type_id'),
-                                 bool(record.get('warnings') or record.get('flicker'))))
+            type_id = record.get('type_id')
+            if type_id is None and record.get('rule'):
+                from assignment.training.subgoal.rules import TID
+                type_id = TID[record['rule']['type1']]
+            self.history.append((self.step_i, type_id, bool(record.get('warnings') or record.get('flicker'))))
+            if self.subgoaler is not None and self.subgoaler.specs is not None:
+                rule_view = self.renderer.render(data=self.subgoaler.scratch_for(0))
         for k in range(STRIDE):
             step = self.step_i
             if self.video and (k == 0 or self.diag.get('every_step')):
                 live = record if k == 0 else dict(record, **truth(env.env))
                 self.stream.append(diag_frame(self.renderer, self.kind, env.env, step, int(self.info.get('placed', 0)),
-                                              self.goal_frames, live, self.history, self.task.horizon, self.title))
+                                              self.goal_frames, live, self.history, self.task.horizon, self.title,
+                                              rule_view=rule_view))
             _, _, terminated, truncated, self.info = env.step(block[k])
             info = self.info
             while len(self.stage_steps) < info['placed']:
@@ -454,15 +523,89 @@ class EpisodeEnv:
         self.env.close()
         if self.stream is not None:
             self.stream.close()
-        return dict(scene_seed=self.seed, sample_seed=self.sample_seed, success=self.success, steps=self.step_i,
-                    max_placed=int(self.max_placed), final_count=int(self.info.get('count', 0)),
-                    first_placement_step=self.first_placement, ground_falls=int(self.ground),
-                    grasp_steps=int(self.touched), lifted_steps=int(self.lifted), stage_steps=self.stage_steps,
-                    event_counts=event_counts(found),
-                    events=[dict(step=int(e['step']), event=e['event'], object=int(e['object'])) for e in found])
+        out = dict(scene_seed=self.seed, sample_seed=self.sample_seed, success=self.success, steps=self.step_i,
+                   max_placed=int(self.max_placed), final_count=int(self.info.get('count', 0)),
+                   first_placement_step=self.first_placement, ground_falls=int(self.ground),
+                   grasp_steps=int(self.touched), lifted_steps=int(self.lifted), stage_steps=self.stage_steps,
+                   event_counts=event_counts(found),
+                   events=[dict(step=int(e['step']), event=e['event'], object=int(e['object'])) for e in found])
+        if self.subgoaler is not None:
+            out['rule'] = self.subgoaler.summary()
+        return out
 
 
 WARNINGS = ('unfamiliar_input', 'implausible_goal', 'far_jump', 'unsure_phase')
+_POSTURES = {}
+
+
+def _postures(path):
+    """grasp_postures.json, loaded once per process (None: commanded finger targets as closed postures)."""
+    if not path:
+        return None
+    if path not in _POSTURES:
+        from assignment.training.subgoal.grasp_postures import Postures
+        _POSTURES[path] = Postures.load(path)
+    return _POSTURES[path]
+
+
+class LatentLog:
+    """--save-latents: per-block latents and rule labels of one episode -> parts/scene_{seed}_s{ss}.npz.
+
+    z, g1, g2, driver_goal (T, 192) f16 (raw encoder latents: frame, rule g1/g2, the planner's active subgoal);
+    g2_valid bool; type1/type2 (labels.TYPES ids), box1/box2, placed i8; flags u16 (bit0 post-failure,
+    bit1 recovery active, bit2 driven by a subgoal network); step i32; qpos f32 (T, nq)."""
+
+    def __init__(self):
+        self.rows = []
+
+    def add(self, z, rule_z, driver, truth, extra, net_driven):
+        from assignment.training.subgoal.rules import NET_DRIVEN, TID
+        rule = truth['rule']
+        self.rows.append(dict(z=z, g1=rule_z[0], g2=rule_z[1], driver_goal=driver, g2_valid=rule['valid2'],
+                              type1=TID[rule['type1']], type2=TID[rule['type2']], box1=rule['box1'], box2=rule['box2'],
+                              placed=truth['placed'], flags=rule['flags'] | (NET_DRIVEN if net_driven else 0),
+                              step=truth['step'], qpos=extra['qpos']))
+
+    def save(self, folder, seed, sample_seed):
+        if not self.rows:
+            return None
+        cols = {k: [r[k] for r in self.rows] for k in self.rows[0]}
+        dtypes = dict(z=np.float16, g1=np.float16, g2=np.float16, driver_goal=np.float16, g2_valid=bool,
+                      type1=np.int8, type2=np.int8, box1=np.int8, box2=np.int8, placed=np.int8, flags=np.uint16,
+                      step=np.int32, qpos=np.float32)
+        arrays = {k: np.asarray(np.stack(v) if k in ('z', 'g1', 'g2', 'driver_goal', 'qpos') else v, dtypes[k])
+                  for k, v in cols.items()}
+        name = f'scene_{seed}_s{sample_seed}.npz'
+        path = Path(folder)/'parts'/name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.stem+'.tmp.npz')
+        np.savez(tmp, **arrays)
+        os.replace(tmp, path)
+        return dict(file=f'parts/{name}', length=len(self.rows))
+
+
+def _np(x):
+    return None if x is None else x.float().cpu().numpy()
+
+
+def rule_distances(agent, rule_z, gap2):
+    """Squared L2 / gap2 between the planner's active subgoal(s) and the rule's g1 (g2)."""
+    goal = getattr(agent, 'goal', None)
+    if goal is None or rule_z is None:
+        return {}
+    out = dict(rule_d1=round(float((goal-rule_z[0]).square().sum()/gap2), 4))
+    goal2 = getattr(agent, 'goal2', None)
+    if goal2 is not None:
+        out['rule_d2'] = round(float((goal2-rule_z[1]).square().sum()/gap2), 4)
+    return out
+
+
+def dist_summary(values):
+    if not values:
+        return dict(n=0)
+    v = np.asarray(values, float)
+    return dict(n=int(len(v)), mean=float(v.mean()), median=float(np.median(v)), p90=float(np.percentile(v, 90)),
+                within_reach=float((v < .25).mean()))
 
 
 def reset_agent(agent, kind, goals, seed, episode_seed):
@@ -470,7 +613,7 @@ def reset_agent(agent, kind, goals, seed, episode_seed):
         goal_frames, init_frame = scene_goal_frames(goals, seed)
         agent.reset(goal_frames, init_frame, episode_seed)
         return len(goal_frames)
-    if kind == 'keyframe':
+    if kind == 'keyframe' or kind in RULE_KINDS:
         agent.reset(seed=episode_seed)
     else:
         agent.reset(episode_seed)
@@ -500,31 +643,58 @@ def agent_fields(kind, agent, n_goals, blocks, block_log):
 
 
 def keep_records(kind, video, diag):
-    return bool(video or diag['block_log'] or kind == 'keyframe')
+    return bool(video or diag['block_log'] or kind == 'keyframe' or diag.get('save_latents'))
 
 
 def run_episode(job):
     """proc engine: one whole episode in this worker process."""
+    import torch
     kind, checkpoint, world_model, config, seed, task_kwargs, resolution, video, goals, sample_seed, diag, extra = job
     agent = make_agent(kind, checkpoint, world_model, config, extra)
     n_goals = reset_agent(agent, kind, goals, seed, seed+1_000_000*sample_seed)
     ep = EpisodeEnv(kind, seed, sample_seed, task_kwargs, resolution, video, diag, goals)
     keep, blocks, agent_s = keep_records(kind, video, diag), [], 0.
+    rule_z, dists = None, []
+    log = LatentLog() if diag.get('save_latents') else None
+    gap2 = getattr(agent, 'gap2', None) or _gap2()
     while True:
         frame, obs = ep.observe()
+        imgs, extra_fields = ep.goal_images(), ep.latent_fields()
         t0 = time.time()
-        block = agent.step(frame)
+        with torch.no_grad():
+            if imgs is not None:
+                rule_z = agent._encode(imgs)
+            if kind == 'rule':
+                block = agent.step(frame, subgoal=dict(goal=rule_z[0], goal2=rule_z[1], valid2=obs['rule']['valid2'],
+                                                       source='rule'))
+            else:
+                block = agent.step(frame)
         agent_s += time.time()-t0
-        record = dict(obs, **agent.diag()) if keep else None
-        if keep:
+        rd = rule_distances(agent, rule_z, gap2) if kind != 'rule' else {}
+        if rd:
+            dists.append(rd['rule_d1'])
+        record = dict(obs, **agent.diag(), **rd) if keep else None
+        if log is not None:
+            log.add(_np(agent.frames[-1]), _np(rule_z), _np(agent.goal), obs, extra_fields, kind == 'subgoal')
+        if keep and (video or diag['block_log'] or kind == 'keyframe'):
             blocks.append(record)
         if video and hasattr(agent, 'video_diag'):
             record = dict(record, **agent.video_diag())
         if ep.act(block, record):
             break
     fields = ep.result()
-    return dict(fields, **agent_fields(kind, agent, n_goals, blocks, diag['block_log']), agent_s=round(agent_s, 1),
-                seconds=round(time.time()-ep.start, 1))
+    out = dict(fields, **agent_fields(kind, agent, n_goals, blocks, diag['block_log']), agent_s=round(agent_s, 1),
+               seconds=round(time.time()-ep.start, 1))
+    if diag.get('rules') and kind != 'rule':
+        out['rule_dist'] = dist_summary(dists)
+    if log is not None:
+        out['latents'] = log.save(diag['save_latents'], seed, sample_seed)
+    return out
+
+
+def _gap2():
+    from assignment.training.subgoal.rules import GAP2
+    return GAP2
 
 
 def _env_worker(conn, gpu, task_kwargs, resolution):
@@ -539,13 +709,13 @@ def _env_worker(conn, gpu, task_kwargs, resolution):
         if msg[0] == 'reset':
             _, kind, seed, sample_seed, video, diag, goals = msg
             ep = EpisodeEnv(kind, seed, sample_seed, task_kwargs, resolution, video, diag, goals)
-            conn.send(('obs',)+ep.observe())
+            conn.send(('obs',)+ep.observe()+(ep.goal_images(), ep.latent_fields()))
         elif msg[0] == 'act':
             if ep.act(msg[1], msg[2]):
                 conn.send(('done', ep.result()))
                 ep = None
             else:
-                conn.send(('obs',)+ep.observe())
+                conn.send(('obs',)+ep.observe()+(ep.goal_images(), ep.latent_fields()))
         else:  # 'close'
             break
 
@@ -556,7 +726,9 @@ class VecRunner:
 
     Every round, each running episode contributes its current frame; frames are encoded in one batch,
     each agent observes (keyframe subgoals predicted in one batch), every agent that needs a chunk is
-    planned in one batch, and each env executes its next block. A finished slot starts the next scene."""
+    planned in one batch, and each env executes its next block. A finished slot starts the next scene.
+    Rule labels: synthesized (g1, g2) frames that changed are encoded in a second batch (fixed size 2n) and
+    cached per slot; kind rule drives the planners with them, other kinds only log the distance."""
 
     def __init__(self, kind, checkpoint, world_model, config, extra, n_envs, gpu, task, resolution, goals,
                  compile=True, ctx=None):
@@ -583,11 +755,18 @@ class VecRunner:
         n_goals = reset_agent(self.agents[slot], kind, goals, seed, seed+1_000_000*sample_seed)
         self.conns[slot].send(('reset', kind, seed, sample_seed, video, diag, goals))
         return dict(i=i, video=video, diag=diag, n_goals=n_goals, keep=keep_records(kind, video, diag), blocks=[],
-                    agent_s=0., start=time.time())
+                    agent_s=0., start=time.time(), seed=seed, sample_seed=sample_seed, rule_z=None, dists=[],
+                    log=LatentLog() if diag.get('save_latents') else None,
+                    log_blocks=bool(video or diag['block_log'] or kind == 'keyframe'))
 
     def _finish(self, slot, st, fields):
         extra = agent_fields(self.kind, self.agents[slot], st['n_goals'], st['blocks'], st['diag']['block_log'])
-        return dict(fields, **extra, agent_s=round(st['agent_s'], 1), seconds=round(time.time()-st['start'], 1))
+        out = dict(fields, **extra, agent_s=round(st['agent_s'], 1), seconds=round(time.time()-st['start'], 1))
+        if st['diag'].get('rules') and self.kind != 'rule':
+            out['rule_dist'] = dist_summary(st['dists'])
+        if st['log'] is not None:
+            out['latents'] = st['log'].save(st['diag']['save_latents'], st['seed'], st['sample_seed'])
+        return out
 
     def run(self, jobs):
         """Yields (job index, episode record) as episodes finish."""
@@ -609,7 +788,7 @@ class VecRunner:
                     slots[slot] = self._start(slot, *pending.pop())
                     msg = self.conns[slot].recv()
                 if msg is not None:
-                    obs[slot] = msg[1:]  # (frame, truth)
+                    obs[slot] = msg[1:]  # (frame, truth, goal images or None, latent extras or None)
             if not obs:
                 continue
             order = sorted(obs)
@@ -617,17 +796,37 @@ class VecRunner:
             t0 = time.time()
             with torch.no_grad():
                 zs = self.vec.encode_batch(agents, np.stack([obs[s][0] for s in order]), self.n)
-                need = self.vec.observe_batch(agents, zs)
+                fresh = [s for s in order if obs[s][2] is not None]
+                if fresh:  # changed rule (g1, g2) frames: one padded batch of fixed size 2n
+                    gz = self.vec.encode_batch(agents, np.concatenate([obs[s][2] for s in fresh]), 2*self.n)
+                    for j, s in enumerate(fresh):
+                        slots[s]['rule_z'] = (gz[2*j], gz[2*j+1])
+                subgoals = None
+                if self.kind == 'rule':
+                    subgoals = [dict(goal=slots[s]['rule_z'][0], goal2=slots[s]['rule_z'][1],
+                                     valid2=obs[s][1]['rule']['valid2'], source='rule') for s in order]
+                need = self.vec.observe_batch(agents, zs, subgoals)
                 chunks = dict(zip(need, self.vec.plan_batch([agents[k] for k in need], self.n))) if need else {}
                 blocks = [a.act(chunks.get(k)) for k, a in enumerate(agents)]
+                dists = [rule_distances(a, slots[s]['rule_z'], getattr(a, 'gap2', None) or _gap2())
+                         if self.kind != 'rule' else {} for a, s in zip(agents, order)]
+                logging = [s for s in order if slots[s]['log'] is not None]
+                if logging:
+                    z_np = torch.stack(zs).float().cpu().numpy()
             share = (time.time()-t0)/len(order)
             for k, s in enumerate(order):
                 st = slots[s]
                 st['agent_s'] += share
+                if dists[k]:
+                    st['dists'].append(dists[k]['rule_d1'])
+                if st['log'] is not None:
+                    st['log'].add(z_np[k], _np(torch.stack(st['rule_z'])), _np(agents[k].goal), obs[s][1], obs[s][3],
+                                  self.kind == 'subgoal')
                 record = None
                 if st['keep']:
-                    record = dict(obs[s][1], **agents[k].diag())
-                    st['blocks'].append(record)
+                    record = dict(obs[s][1], **agents[k].diag(), **dists[k])
+                    if st['log_blocks']:
+                        st['blocks'].append(record)
                 if st['video'] and hasattr(agents[k], 'video_diag'):
                     record = dict(record, **agents[k].video_diag())
                 self.conns[s].send(('act', blocks[k], record if st['video'] else None))
@@ -668,6 +867,15 @@ def _rel(v):
     return v
 
 
+def _policy_encoder(checkpoint):
+    """info['encoder'] of a policy checkpoint (the world model it was trained on), or None."""
+    try:
+        import torch
+        return torch.load(checkpoint, map_location='cpu', weights_only=False)['info'].get('encoder')
+    except Exception:  # noqa: BLE001 - metadata only
+        return None
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('checkpoints', nargs='+', type=Path)
@@ -676,8 +884,19 @@ def main():
                    help='Run directory: report.json, result.txt, run_config.json, video/ (and blocks/)')
     p.add_argument('--world-model', type=Path, default=None,
                    help="Optional world-model checkpoint path (overrides info['encoder'] in the policy checkpoint)")
-    p.add_argument('--kind', choices=('df', 'goal', 'goal-fwd', 'keyframe'), default='df',
-                   help='goal-fwd: the e9 planner (forward scoring + holding probe) on the every-80 subgoals')
+    p.add_argument('--kind', choices=('df', 'goal', 'goal-fwd', 'keyframe', 'rule', 'subgoal'), default='df',
+                   help='goal-fwd: the e9 planner (forward scoring + holding probe) on the every-80 subgoals; '
+                        'rule: closed-loop subgoals from the privileged rule subgoaler (oracle); '
+                        'subgoal: closed-loop subgoals from a subgoal network (--subgoal-net)')
+    p.add_argument('--subgoal-net', type=Path, default=None, help='Subgoal network checkpoint (--kind subgoal)')
+    p.add_argument('--rule-labels', action='store_true',
+                   help='Run the rule subgoaler under any kind: block-log rule fields and the distance between the '
+                        "driving subgoal and the rule's g1 (implied by --kind rule and --save-latents)")
+    p.add_argument('--postures', type=Path, default=Path('checkpoints/rules/grasp_postures.json'),
+                   help='Calibrated grasp postures for the rule subgoaler (subgoal.grasp_postures)')
+    p.add_argument('--save-latents', type=Path, default=None,
+                   help='Write per-block latents and rule labels: DIR/parts/scene_{seed}_s{ss}.npz, DIR/manifest.jsonl, '
+                        'DIR/info.json (merge with subgoal.pack)')
     p.add_argument('--probe-holding', type=Path, default=Path('checkpoints/probe/holding-mlp-c1.pt'),
                    help='Holding probe for --kind goal-fwd')
     p.add_argument('--generator', type=Path, default=None, help='Keyframe generator checkpoint (--kind keyframe)')
@@ -726,7 +945,16 @@ def main():
         p.error(f'--kind {args.kind} requires --goals')
     if engine == 'vec' and args.kind == 'df':
         p.error('--engine vec supports the planners (--kind goal/keyframe); use --engine proc for --kind df')
+    rules = args.kind == 'rule' or args.rule_labels or args.save_latents is not None
+    if rules and args.kind == 'df':
+        p.error('rule labels need a planner kind')
+    if rules and not args.postures.exists():
+        p.error(f'--postures {args.postures} not found: run python -m assignment.training.subgoal.grasp_postures')
+    if args.kind == 'subgoal' and args.subgoal_net is None:
+        p.error('--kind subgoal requires --subgoal-net')
     extra = None
+    if args.kind in RULE_KINDS:
+        extra = dict(subgoal_net=str(args.subgoal_net) if args.kind == 'subgoal' else None)
     if args.kind == 'goal-fwd':
         extra = dict(probe_holding=str(args.probe_holding))
     if args.kind == 'keyframe':
@@ -770,7 +998,19 @@ def main():
                 _write_atomic(out/'run_config.json', json.dumps(run_config, indent=2))
                 meta = dict(commit=commit, kind=args.kind, engine=engine, policy=str(checkpoint), world_model=wm,
                             config=config, generator=extra and extra.get('subgoal'), bank=extra and extra.get('bank'),
-                            goals=args.goals and str(args.goals), seeds=[seeds[0], seeds[-1]], task=task)
+                            goals=args.goals and str(args.goals), seeds=[seeds[0], seeds[-1]], task=task,
+                            subgoal_net=extra and extra.get('subgoal_net'), rule_labels=rules,
+                            postures=str(args.postures) if rules else None)
+                latents = None
+                if args.save_latents:
+                    latents = args.save_latents/out.name if several else args.save_latents
+                    latents.mkdir(parents=True, exist_ok=True)
+                    _write_atomic(latents/'info.json', json.dumps(dict(
+                        schema='subgoal-latents-v1', run=str(out), kind=args.kind, policy=_rel(checkpoint),
+                        encoder=_rel(Path(wm)) if wm else _policy_encoder(checkpoint), config=config,
+                        subgoal_net=extra and extra.get('subgoal_net'), postures=_rel(args.postures), gap2=_gap2(),
+                        split=args.split, start_seed=args.start_seed, scenes=len(seeds), sample_seeds=args.sample_seeds,
+                        commit=commit, condition=args.kind), indent=1))
                 per_seed = {ss: [None]*len(seeds) for ss in args.sample_seeds}
                 if engine == 'vec':
                     if runner is not None:
@@ -789,7 +1029,9 @@ def main():
                              args.goals and str(args.goals), sample_seed,
                              dict(size=args.video_size, every_step=args.video_every_step, msaa=args.msaa,
                                   block_log=str(out/'blocks'/f'scene_{s}_seed{sample_seed}.jsonl')
-                                  if args.block_log else None),
+                                  if args.block_log else None, rules=rules,
+                                  postures=str(args.postures) if rules else None,
+                                  save_latents=str(latents) if latents else None),
                              extra)
                             for i, s in enumerate(seeds)]
                     if len(args.sample_seeds) > 1:
@@ -804,6 +1046,12 @@ def main():
                     t0, results = time.time(), per_seed[sample_seed]
                     for done, (i, r) in enumerate(stream, 1):
                         results[i] = r
+                        if latents and r.get('latents'):
+                            with open(latents/'manifest.jsonl', 'a') as f:
+                                f.write(json.dumps(dict(scene_seed=r['scene_seed'], sample_seed=r['sample_seed'],
+                                                        **r['latents'], max_placed=r['max_placed'],
+                                                        final_count=r['final_count'], success=r['success'],
+                                                        condition=args.kind))+'\n')
                         save_outputs(out, per_seed, target, meta, 'running')
                         placed = [x['max_placed'] for x in results if x is not None]
                         rate = lambda k: sum(x >= k for x in placed)/done

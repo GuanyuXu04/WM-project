@@ -372,6 +372,115 @@ class ForwardGoalAgent(GoalPlanningAgent):
         return score, when.gather(1, which[:, None])[:, 0]+h0
 
 
+class ExternalSubgoalAgent(GoalPlanningAgent):
+    """Planner driven by two closed-loop subgoals (g1, g2) given at every block: the privileged rule
+    subgoaler's synthesized keyframe latents (kind 'rule'), or a subgoal network that regresses them from the
+    last C latents (kind 'subgoal': subgoal.subgoal_net, batched over episodes by the vec engine).
+
+    Scoring (lower is better, squared L2 in units of gap2, the median scripted keyframe gap^2):
+      'min'  min_k ||z_hat_k - g1||^2 over the imagined horizon (default)
+      'fwd'  min over imagined steps k >= fwd_start and over {g1, g2} of the distance, minus fwd_bonus for g2
+    policy_goal_source: which subgoal conditions a goal-conditioned policy (policy_goal=True): 'g1' or 'g2'
+    (g2 falls back to g1 when it is not valid, e.g. after the last placement).
+    reset() ignores goal_frames/init_frame, so the evaluator's goal-agent call signature still works."""
+    SCORES = ('min', 'fwd')
+
+    def __init__(self, policy_path, device='cuda', subgoal=None, candidates=16, score='min', fwd_bonus=.05,
+                 fwd_start=2, policy_goal_source='g1', gap2=None, **kwargs):
+        if score not in self.SCORES:
+            raise ValueError(f'score must be one of {self.SCORES}')
+        if policy_goal_source not in ('g1', 'g2'):
+            raise ValueError("policy_goal_source must be 'g1' or 'g2'")
+        self.subgoal_net = None
+        super().__init__(policy_path, device, candidates=candidates, **kwargs)
+        from assignment.training.subgoal.rules import GAP2
+        info = {}
+        if subgoal:
+            from assignment.training.subgoal.subgoal_net import load_subgoal_net
+            self.subgoal_net, info = load_subgoal_net(subgoal, device)
+            self.subgoal_net.eval()
+        self.gap2 = float(gap2 or info.get('gap2') or GAP2)
+        self.score, self.fwd_bonus, self.fwd_start = score, fwd_bonus, fwd_start
+        self.policy_goal_source = policy_goal_source
+        self.reset()
+
+    def reset(self, goal_frames=None, init_frame=None, seed=None):
+        super().reset(seed=seed)
+        self.context, self.record = [], {}
+        self.goal2, self.valid2, self.source = None, False, None
+
+    def diag(self):
+        return dict(self.record)
+
+    def subgoal_input(self, z):
+        """(C, D) raw-latent network input if z were observed now (does not change the agent's state)."""
+        C = self.subgoal_net.cfg.context
+        ctx = (self.context+[z])[-C:]
+        return torch.stack([ctx[0]]*(C-len(ctx))+ctx)
+
+    @staticmethod
+    @torch.no_grad()
+    def predict_subgoals(agents, zs):
+        """Subgoal-network outputs for several agents in one batch -> list of dict(goal, goal2, valid2, source)."""
+        out = agents[0].subgoal_net.predict_all(torch.stack([a.subgoal_input(z) for a, z in zip(agents, zs)]))
+        return [dict(goal=out['goal'][i].float(), goal2=out['goal2'][i].float(), valid2=True, source='net')
+                for i in range(len(agents))]
+
+    @torch.no_grad()
+    def observe(self, z, subgoal=None):
+        """subgoal: dict(goal, goal2, valid2, source) (rule latents, or precomputed network outputs);
+        None: predict with this agent's subgoal network."""
+        if subgoal is None:
+            if self.subgoal_net is None:
+                raise RuntimeError('ExternalSubgoalAgent.observe needs a subgoal (kind rule) or a subgoal network')
+            subgoal = self.predict_subgoals([self], [z])[0]
+        if self.subgoal_net is not None:
+            self.context = (self.context+[z])[-self.subgoal_net.cfg.context:]
+        self._observe_state(z)
+        self.goal, self.goal2 = subgoal['goal'], subgoal.get('goal2')
+        self.valid2 = bool(subgoal.get('valid2', self.goal2 is not None)) and self.goal2 is not None
+        self.source = subgoal.get('source')
+        self.record = dict(subgoal_source=self.source,
+                           jump=round(float((self.goal-z).square().sum()/self.gap2), 4))
+        return not self.queue
+
+    @torch.no_grad()
+    def step(self, frame, subgoal=None, z=None):
+        """proc engine: one block from the frame (or its latent z) and the externally given subgoal."""
+        z = self._encode(frame[None])[0] if z is None else z
+        chunk = None
+        if self.observe(z, subgoal):
+            blocks = self._sample_prior(self.candidates)
+            chunk = self._choose(blocks, self._predict(blocks) if self.candidates > 1 else None)
+        return self.act(chunk)
+
+    def _policy_goal(self, n):
+        if not self.policy_goal or self.goal is None:
+            return None
+        g = self.goal2 if self.policy_goal_source == 'g2' and self.valid2 else self.goal
+        return ((g-self.z_mean)/self.z_std)[None].expand(n, -1)
+
+    def _score(self, pred):
+        goals = [self.goal]+([self.goal2] if self.score == 'fwd' and self.valid2 else [])
+        h0 = min(self.fwd_start, pred.size(1)-1) if self.score == 'fwd' else 0
+        ph, G = pred[:, h0:], torch.stack(goals)
+        d = (ph[:, :, None]-G[None, None]).square().sum(-1)/self.gap2              # (n, H, W)
+        d = d-self.fwd_bonus*torch.arange(len(goals), device=d.device, dtype=d.dtype)
+        per, when = d.min(1)
+        score, which = per.min(1)
+        self.last_which = which
+        return score, when.gather(1, which[:, None])[:, 0]+h0
+
+    def _choose(self, blocks, pred):
+        chunk = super()._choose(blocks, pred)
+        if pred is not None and len(blocks) > 1:
+            s = self.last_distance.float().cpu().numpy()
+            best = int(s.argmin())
+            self.record.update(best=float(s[best]), median=float(np.median(s)), worst=float(s.max()),
+                               best_step=int(self.last_when[best])+1, best_target=int(self.last_which[best])+1)
+        return chunk
+
+
 class KeyframePlanningAgent(GoalPlanningAgent):
     """Planner whose subgoal is re-predicted at every replanning step by the keyframe generator.
 
