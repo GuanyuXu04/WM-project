@@ -178,3 +178,23 @@ class BCPolicy:
             chunk = self.model(torch.from_numpy(self.observe(env))[None])[0].numpy()
             self.queue = list(np.clip(chunk[:self.execute], -1, 1).astype(np.float32))
         return self.queue.pop(0), 'bc'
+
+
+def main():
+    """Teacher training cache (privileged features + clean scripted actions) from collect.py folders."""
+    import argparse
+    p = argparse.ArgumentParser(description='Build the cache that scripts/train_stack_bc.py trains the privileged '
+                                            'teacher on: per-step features, clean scripted actions (DART labels) '
+                                            'and executed actions of every episode of one split.')
+    p.add_argument('--data', type=Path, nargs='+', required=True, help='collect.py output folders (manifest.json)')
+    p.add_argument('--out', type=Path, required=True)
+    p.add_argument('--split', default='train')
+    p.add_argument('--workers', type=int, default=16)
+    args = p.parse_args()
+    index = build_cache(args.data, args.out, args.split, args.workers)
+    print(json.dumps(dict(out=str(args.out), episodes=len(index['lengths']), steps=int(sum(index['lengths'])))),
+          flush=True)
+
+
+if __name__ == '__main__':
+    main()

@@ -64,7 +64,7 @@ def summarize(results, target):
     ruled = [r for r in results if 'rule' in r]
     if ruled:
         from assignment.training.subgoal.rules import EVENTS as RULE_EVENTS
-        out['rule_events'] = {k: int(sum(r['rule']['events'][k] for r in ruled)) for k in RULE_EVENTS}
+        out['rule_events'] = {k: int(sum(r['rule']['events'].get(k, 0) for r in ruled)) for k in RULE_EVENTS}
     dist = [r['rule_dist'] for r in results if r.get('rule_dist', {}).get('n')]
     if dist:
         n_blocks = sum(d['n'] for d in dist)
@@ -425,9 +425,10 @@ class EpisodeEnv:
         self.renderer = DiagRenderer(self.env.env, self.diag['size']) if video else None
         self.subgoaler = None
         if self.diag.get('rules'):
-            from assignment.training.subgoal.rules import RuleSubgoaler
+            from assignment.training.subgoal.rules import Bands, RuleSubgoaler
             self.subgoaler = RuleSubgoaler(self.env.env, self.env.goal, self.env.half,
-                                           postures=_postures(self.diag.get('postures')))
+                                           postures=_postures(self.diag.get('postures')),
+                                           bands=Bands.from_dict(self.diag.get('bands')))
         self.goal_frames = scene_goal_frames(goals, seed)[0] if video and kind in GOAL_KINDS else None
         # Full privileged object trajectory for the event labeler (env.history keeps only 31 rows).
         self.obj_rows = [{k: v for k, v in self.env.env.history[-1].items() if k.startswith('object_')}]
@@ -455,6 +456,10 @@ class EpisodeEnv:
         # Privileged positions for the block log (subgoal analysis); never seen by the agent.
         where = dict(hand=np.round(hand_point(env), 4).tolist(), boxes=np.round(row['object_bounds'].mean(1), 4).tolist(),
                      tower=[int(i) for i in np.flatnonzero(members)], goal_zone=np.round(self.env.goal, 4).tolist())
+        if self.diag.get('log_fingers'):
+            # grip diagnostics: finger joint positions and the commanded targets the delta actions integrate into
+            where.update(fingers=np.round(env.data.qpos[env.qids[3:]], 4).tolist(),
+                         finger_targets=np.round(env.targets[3:], 4).tolist())
         out = dict(step=self.step_i, placed=int(self.info.get('placed', 0)), **truth(env), **where)
         if self.subgoaler is not None:
             out['rule'] = self.subgoaler.update(self.step_i)
@@ -894,6 +899,9 @@ def main():
                         "driving subgoal and the rule's g1 (implied by --kind rule and --save-latents)")
     p.add_argument('--postures', type=Path, default=Path('checkpoints/rules/grasp_postures.json'),
                    help='Calibrated grasp postures for the rule subgoaler (subgoal.grasp_postures)')
+    p.add_argument('--rule-bands', type=json.loads, default=None,
+                   help='JSON overrides of rules.Bands for the rule subgoaler, e.g. \'{"retry_tipped": false}\' '
+                        '(skip every tipped box, as rules v1 did)')
     p.add_argument('--save-latents', type=Path, default=None,
                    help='Write per-block latents and rule labels: DIR/parts/scene_{seed}_s{ss}.npz, DIR/manifest.jsonl, '
                         'DIR/info.json (merge with subgoal.pack)')
@@ -925,6 +933,9 @@ def main():
     p.add_argument('--msaa', type=int, default=None,
                    help='Multisampling of the rendered frames (default: the model default, 4, as in the training data). '
                         '2 makes runs bit-reproducible; 4 has +-1 pixel EGL jitter between identical states')
+    p.add_argument('--log-fingers', action='store_true',
+                   help='With --block-log: also log the finger joint positions and commanded finger targets per block '
+                        '(grip diagnostics; adds 44 numbers per row)')
     p.add_argument('--block-log', action='store_true',
                    help='Write per-block diagnostics (agent.diag() and privileged truth) as JSONL for every episode')
     p.add_argument('--sample-seeds', '--seed', dest='sample_seeds', type=int, nargs='+', default=[0],
@@ -950,6 +961,14 @@ def main():
         p.error('rule labels need a planner kind')
     if rules and not args.postures.exists():
         p.error(f'--postures {args.postures} not found: run python -m assignment.training.subgoal.grasp_postures')
+    if args.rule_bands is not None:
+        if not rules:
+            p.error('--rule-bands needs the rule subgoaler (--kind rule, --rule-labels or --save-latents)')
+        from assignment.training.subgoal.rules import Bands
+        try:
+            Bands.from_dict(args.rule_bands)
+        except (TypeError, ValueError) as e:
+            p.error(f'--rule-bands: {e}')
     if args.kind == 'subgoal' and args.subgoal_net is None:
         p.error('--kind subgoal requires --subgoal-net')
     extra = None
@@ -1000,7 +1019,8 @@ def main():
                             config=config, generator=extra and extra.get('subgoal'), bank=extra and extra.get('bank'),
                             goals=args.goals and str(args.goals), seeds=[seeds[0], seeds[-1]], task=task,
                             subgoal_net=extra and extra.get('subgoal_net'), rule_labels=rules,
-                            postures=str(args.postures) if rules else None)
+                            postures=str(args.postures) if rules else None,
+                            rule_bands=args.rule_bands if rules else None)
                 latents = None
                 if args.save_latents:
                     latents = args.save_latents/out.name if several else args.save_latents
@@ -1029,8 +1049,9 @@ def main():
                              args.goals and str(args.goals), sample_seed,
                              dict(size=args.video_size, every_step=args.video_every_step, msaa=args.msaa,
                                   block_log=str(out/'blocks'/f'scene_{s}_seed{sample_seed}.jsonl')
-                                  if args.block_log else None, rules=rules,
+                                  if args.block_log else None, log_fingers=args.log_fingers, rules=rules,
                                   postures=str(args.postures) if rules else None,
+                                  bands=args.rule_bands if rules else None,
                                   save_latents=str(latents) if latents else None),
                              extra)
                             for i, s in enumerate(seeds)]

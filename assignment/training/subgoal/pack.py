@@ -14,6 +14,8 @@ Output (rows = blocks, concatenated episode by episode):
               start, length, max_placed, source}] with split = labels.gen_split(scene_seed)
 
   python -m assignment.training.subgoal.pack dataset/subgoal/c0-a dataset/subgoal/c0-b --out dataset/subgoal/c0
+
+A folder may still be collecting: finished part files are read, the one being written is skipped.
 """
 import argparse
 import json
@@ -37,6 +39,8 @@ def read_manifest(folder):
                 r = json.loads(line)
                 rows[r['file']] = r
     for part in sorted((folder/'parts').glob('scene_*_s*.npz')):
+        if part.name.endswith('.tmp.npz'):   # being written by a running collection
+            continue
         name = f'parts/{part.name}'
         if name not in rows:
             seed, ss = part.stem[len('scene_'):].split('_s')

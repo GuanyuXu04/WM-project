@@ -7,8 +7,8 @@ import unittest
 
 import numpy as np
 
-from assignment.training.subgoal.rules import (KEPT, POST_FAILURE, RECOVERY, Memory, Scene, classify, compose,
-                                               subgoal_specs)
+from assignment.training.subgoal.rules import (KEPT, POST_FAILURE, RECOVERY, Bands, Memory, Scene, _quat_mat,
+                                               classify, compose, flat_quat, rest_quat, subgoal_specs, up_axis)
 
 N = 4
 SEED = 200016
@@ -34,6 +34,17 @@ class World:
         self.force = np.zeros((N, 6))
         self.ground = np.zeros(N, np.int16)
         self.free = np.zeros(N, bool)      # True: not resting on the table (stacked or in the hand)
+        self.quat = np.tile([1., 0, 0, 0], (N, 1))
+
+    def lay(self, i, xy=None, yaw_deg=0.):
+        """Box i on its side on the table (body z horizontal, rolled 90 deg about x, then yawed)."""
+        c, s = np.cos(np.radians(yaw_deg)/2), np.sin(np.radians(yaw_deg)/2)
+        r = np.sqrt(.5)
+        self.quat[i] = (c*r, c*r, s*r, s*r)           # yaw (about z) * roll 90 (about x)
+        if xy is not None:
+            self.pos[i, :2] = xy
+        self.pos[i, 2] = self.size[i, 1]/2
+        self.free[i] = False
 
     def stack(self, upper, lower):
         self.pos[upper, :2] = self.pos[lower, :2]
@@ -59,8 +70,9 @@ class World:
     def row(self):
         pose = np.zeros((N, 7))
         pose[:, :3] = self.pos
-        pose[:, 3] = 1
-        bounds = np.stack([self.pos-self.size/2, self.pos+self.size/2], 1)
+        pose[:, 3:] = self.quat
+        ext = np.stack([np.abs(_quat_mat(q))@(sz/2) for q, sz in zip(self.quat, self.size)])
+        bounds = np.stack([self.pos-ext, self.pos+ext], 1)
         on_table = ~self.free & (self.ground == 0)
         return dict(object_pose=pose, object_velocity=np.zeros((N, 6)), object_bounds=bounds,
                     object_contacts=self.contacts.copy(), object_table_contacts=on_table.astype(np.int16),
@@ -232,11 +244,102 @@ class Classify(unittest.TestCase):
         self.assertEqual(self.decide(w, HIGH, memory=memory)[0].type1, 'pre_lift')
         self.assertEqual(self.decide(w, HIGH, memory=memory)[0].type1, 'pre_descend')
 
+    def tall_and_rest(self):
+        """(tall box of the scene, the other boxes in order)."""
+        s = self.scene
+        tall = [b for b in s.order if s.objects[b].size[2] > .07]
+        return tall[-1], [b for b in s.order if b != tall[-1]]
+
+    def test_tipped_box_on_table_is_regrasped_after_upright_boxes(self):
+        w, s = World(self.scene), self.scene
+        t, rest = self.tall_and_rest()
+        memory = Memory()
+        d, memory = self.decide(w, memory=memory)
+        w.lay(t, xy=(.0, -.10))                                           # knocked over
+        d, memory = self.decide(w, memory=memory)
+        self.assertEqual((d.type1, d.box1), ('pre_descend', rest[0]))     # upright boxes first
+        self.assertIn('tipped', [e['event'] for e in d.events])
+        self.assertNotIn('lost', [e['event'] for e in d.events])
+        w.to_zone(rest[0])
+        w.stack(rest[1], rest[0])
+        w.stack(rest[2], rest[1])
+        for _ in range(2):
+            d, memory = self.decide(w, memory=memory)
+        self.assertEqual((d.type1, d.box1, d.rule), ('pre_descend', t, 'approach'))
+        self.assertEqual((d.type2, d.box2), ('pre_close', t))
+        self.assertTrue(d.flags & POST_FAILURE)
+
+    def test_tipped_box_touching_the_tower_or_with_retry_off_is_lost(self):
+        s = self.scene
+        t, rest = self.tall_and_rest()
+        for touching, bands in ((True, None), (False, Bands.from_dict({'retry_tipped': False}))):
+            scene = Scene(**{**vars(s), 'bands': bands or Bands()})
+            w = World(scene)
+            w.to_zone(rest[0])
+            w.stack(rest[1], rest[0])
+            w.stack(rest[2], rest[1])
+            w.lay(t, xy=w.pos[rest[0], :2]+(.0, .09) if touching else (.0, -.10))
+            if touching:
+                w.contacts[t, rest[0]] = w.contacts[rest[0], t] = 1
+            d, _ = classify(w.rows(), qpos_with(scene, HIGH), scene, Memory())
+            self.assertEqual((d.type1, d.rule), ('pre_return', 'done'), f'touching={touching}')
+
+    def test_lying_box_is_grasped_and_placed_on_its_side(self):
+        from assignment.training.subgoal.grasp_postures import DEFAULT_PATH, Postures
+        if not DEFAULT_PATH.exists():
+            self.skipTest(f'{DEFAULT_PATH} missing (R0)')
+        s = Scene(**{**vars(self.scene), 'postures': Postures.load(DEFAULT_PATH)})
+        w = World(s)
+        t, rest = self.tall_and_rest()
+        side = float(s.objects[t].size[1])
+        w.lay(t, xy=(.0, -.10), yaw_deg=30.)
+        w.to_zone(rest[0])
+        w.stack(rest[1], rest[0])
+        w.stack(rest[2], rest[1])
+        top = w.pos[rest[2], 2]+w.size[rest[2], 2]/2
+        d, state = classify(w.rows(), qpos_with(s, HIGH), s, Memory())
+        self.assertAlmostEqual(state.height[t], side)
+        self.assertAlmostEqual(state.height[rest[0]], s.objects[rest[0]].size[2])
+        g1 = subgoal_specs(d, state, s)[0]
+        self.assertAlmostEqual(g1.wrist[2], s.clearance(t, top, side)-s.offset(t)[2])
+        # grasp pose from the posture of a box of its side length, not of the upright tall box
+        at_grasp = w.pos[t]-s.box_offset(t, 'pre_close', side)
+        self.assertGreater(abs(s.box_offset(t, 'pre_close')[2]-s.box_offset(t, 'pre_close', side)[2]), .005)
+        self.assertEqual(classify(w.rows(), qpos_with(s, at_grasp), s, Memory())[0].type1, 'pre_lift')
+        # carried over the tower top, it is released lying on its side, side/2 above the top
+        w.grip(t, lifted_to=top+side/2+.02)
+        w.pos[t, :2] = w.pos[rest[2], :2]
+        d, state = classify(w.rows(), qpos_with(s, HIGH), s, Memory())
+        self.assertEqual((d.type1, d.box1), ('pre_release', t))
+        (box, target, quat), = subgoal_specs(d, state, s)[0].moves
+        self.assertAlmostEqual(target[2], top+side/2)
+        self.assertEqual(up_axis(quat), up_axis(w.quat[t]))
+        self.assertAlmostEqual(abs(_quat_mat(quat)[2, up_axis(quat)]), 1., places=9)
+
     def test_types_are_the_kept_labels(self):
         from assignment.training.subgoal.labels import TYPES
         self.assertEqual(len(KEPT), 8)
         self.assertTrue(set(KEPT) <= set(TYPES))
         self.assertNotIn('mid_transport', KEPT)
+
+
+class RestQuat(unittest.TestCase):
+    def test_snaps_the_most_vertical_axis_by_the_smallest_rotation(self):
+        rng = np.random.default_rng(0)
+        for _ in range(500):
+            q = rng.normal(size=4)
+            q /= np.linalg.norm(q)
+            R, k = _quat_mat(q), up_axis(q)
+            out = rest_quat(q)
+            self.assertAlmostEqual(np.linalg.norm(out), 1.)
+            M = _quat_mat(out)
+            self.assertEqual(up_axis(out), k)
+            self.assertAlmostEqual(abs(M[2, k]), 1., places=9)
+            if k == 2:
+                np.testing.assert_allclose(out, flat_quat(q))
+            else:   # tilt removed only: the rotation angle equals the axis' angle to vertical
+                angle = np.degrees(np.arccos(np.clip((np.trace(M@R.T)-1)/2, -1, 1)))
+                self.assertAlmostEqual(angle, np.degrees(np.arccos(abs(R[2, k]))), places=6)
 
 
 class Compose(unittest.TestCase):

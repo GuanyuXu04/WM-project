@@ -374,8 +374,9 @@ class ForwardGoalAgent(GoalPlanningAgent):
 
 class ExternalSubgoalAgent(GoalPlanningAgent):
     """Planner driven by two closed-loop subgoals (g1, g2) given at every block: the privileged rule
-    subgoaler's synthesized keyframe latents (kind 'rule'), or a subgoal network that regresses them from the
-    last C latents (kind 'subgoal': subgoal.subgoal_net, batched over episodes by the vec engine).
+    subgoaler's synthesized keyframe latents (kind 'rule'), or a subgoal network that regresses g1 from the
+    last C latents (kind 'subgoal': subgoal.subgoal_net, batched over episodes by the vec engine; it has no
+    g2, so 'fwd' scoring and policy_goal_source 'g2' fall back to g1).
 
     Scoring (lower is better, squared L2 in units of gap2, the median scripted keyframe gap^2):
       'min'  min_k ||z_hat_k - g1||^2 over the imagined horizon (default)
@@ -423,8 +424,9 @@ class ExternalSubgoalAgent(GoalPlanningAgent):
     def predict_subgoals(agents, zs):
         """Subgoal-network outputs for several agents in one batch -> list of dict(goal, goal2, valid2, source)."""
         out = agents[0].subgoal_net.predict_all(torch.stack([a.subgoal_input(z) for a, z in zip(agents, zs)]))
-        return [dict(goal=out['goal'][i].float(), goal2=out['goal2'][i].float(), valid2=True, source='net')
-                for i in range(len(agents))]
+        goal2 = out.get('goal2')      # the g1-only network (subgoal-net-v2) has no second subgoal
+        return [dict(goal=out['goal'][i].float(), goal2=None if goal2 is None else goal2[i].float(),
+                     valid2=goal2 is not None, source='net') for i in range(len(agents))]
 
     @torch.no_grad()
     def observe(self, z, subgoal=None):

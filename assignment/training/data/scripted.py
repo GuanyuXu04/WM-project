@@ -1,8 +1,13 @@
-"""Scripted stacking policies with optional recovery and plan variation.
+"""Scripted stacking policies with optional recovery, plan variation and a faster free-space speed.
 
 Extends VariedBoxController without changing it. Recovery continues after a
 failed grasp, drop or collapse instead of stopping; plan variation perturbs
 waypoints/grasp pose/speed of the plan and is distinct from action noise.
+speed = K multiplies the wrist step limits of the free-space phases (clear,
+approach, transport, retreat) by K, capped by the env's 0.015 m/step; the
+contact and precision phases (descend, close, lift, lower, release) and the
+fixed waits are unchanged. K = 2 keeps 30/30 full stacks with no failures and
+places the 4th box ~250 steps earlier (MEMO F10).
 """
 from collections import Counter
 
@@ -11,6 +16,9 @@ import numpy as np
 from cube_pick.varied_boxes import VariedBoxController
 
 VARIATION = dict(speed=(.75, 1.25), grasp_offset_m=.004, extra_clearance_m=(0., .04), place_offset_m=.004)
+# Wrist step limits (m/step, x y z) of the free-space phases in FeedbackStackController.action.
+FREE_SPACE_LIMITS = dict(clear=(.010, .010, .008), approach=(.010, .010, .008), transport=(.005, .005, .003),
+                         retreat=(.010, .010, .008))
 
 
 def resolve_target(target_placement, seed, policy_seed, n_objects=4):
@@ -25,7 +33,7 @@ def resolve_target(target_placement, seed, policy_seed, n_objects=4):
 
 class ScriptedStackPolicy(VariedBoxController):
     def __init__(self, env, mode='nominal', seed=0, recovery=False, variation=None,
-                 max_retries=3, max_object_retries=2, policy_seed=0, sweep=False, target_placement=2):
+                 max_retries=3, max_object_retries=2, policy_seed=0, sweep=False, target_placement=2, speed=1.):
         # Intervention parameters follow the scene seed (paired with nominal);
         # plan variation and a random ('any') target placement follow the per-episode policy seed.
         super().__init__(env, mode, seed, resolve_target(target_placement, seed, policy_seed, len(env.config.objects)))
@@ -39,7 +47,8 @@ class ScriptedStackPolicy(VariedBoxController):
             ranges = dict(VARIATION, **({} if variation is True else variation))
             self.variation = dict(ranges=ranges, speed=float(self.rng.uniform(*ranges['speed'])), placements=[])
         self.sweep = dict(depth_m=float(self.rng.uniform(.015, .04)), step=None) if sweep else None
-        self.parameters.update(recovery=recovery, plan_variation=self.variation, sweep=self.sweep)
+        self.speed = float(speed)
+        self.parameters.update(recovery=recovery, plan_variation=self.variation, sweep=self.sweep, speed=self.speed)
 
     def transition(self, env, phase, **extra):
         if phase == 'stop' and self.recovery and self.recover(env):
@@ -92,8 +101,31 @@ class ScriptedStackPolicy(VariedBoxController):
         self.variation['placements'].append(dict(step=env.elapsed_steps, object=int(self.index),
             grasp_offset_m=grasp.tolist(), extra_clearance_m=clearance, place_offset_m=place.tolist()))
 
+    def free_space_step(self, env, phase):
+        """The wrist delta of a free-space phase with its limits scaled by self.speed: the same target as
+        FeedbackStackController.action (whose state this step's call has already updated)."""
+        wrist = env.data.qpos[env.qids[:3]]
+        offset = env.rotation@self.center
+        desired = wrist.copy()
+        if phase == 'clear':
+            desired[2] = self.clearance-offset[2]
+        elif phase == 'approach':
+            desired = np.r_[self.source[:2], self.clearance]-offset
+        elif phase == 'transport':
+            position = env.privileged()['object_pose'][self.index, :3]
+            desired = wrist+np.r_[self.goal, self.clearance]-position
+        else:   # retreat
+            desired[2] = self.clearance-offset[2]+.04
+        limits = self.speed*np.asarray(FREE_SPACE_LIMITS[phase])
+        return np.clip(desired-env.targets[:3], -limits, limits)
+
     def action(self, env, t):
         action, label = super().action(env, t)
+        if action is not None and self.speed != 1:
+            phase = label.rsplit('/', 1)[-1]
+            if phase in FREE_SPACE_LIMITS:
+                action = action.copy()
+                action[:3] = np.clip(self.free_space_step(env, phase)/env.action_scale[:3], -1, 1)
         if action is not None and self.variation:
             action[:3] = np.clip(action[:3]*self.variation['speed'], -1, 1)
         return action, label

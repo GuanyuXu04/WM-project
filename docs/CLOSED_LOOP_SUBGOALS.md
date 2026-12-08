@@ -28,8 +28,16 @@ last 5 control steps.
 - tower = the table-rooted support component in the goal zone. Unlike `signals.tower`, it does not
   require the boxes to be free of the hand. A hand touching the base would otherwise empty the whole tower.
 - pending = resting on a tower box, last hand contact ≤ 20 steps ago.
-- lost = ground contact, off the table, or tipped. Tipped boxes are skipped in v1.
-- Box order = controller order (height, −mass).
+- tipped = tilted > 25° (`Bands.tip_deg`; a cube on any face is upright), not in the hand, not on the tower.
+- lost = ground contact, off the table, or tipped where it cannot be re-grasped: not resting on the table, or
+  touching a tower box (wedged or leaning; grasping it would pull the tower down).
+- **Tipped boxes (rules v2, 2026-12-07).** A tipped box resting on the table away from the tower is
+  re-grasped after every upright box. It is handled at its height as it lies (its size along the body axis
+  closest to vertical): clearance, grasp posture (`grasp_postures.json` entry of a box that height) and the
+  place target use it, and the synthesized place keyframes keep it on its side (`rules.rest_quat`).
+  Rules v1 skipped every tipped box as lost; `--rule-bands '{"retry_tipped": false}'` skips them again (heights
+  and place orientations stay v2's, identical to v1 while no box lies on a side).
+- Box order = controller order (height, −mass), upright boxes before tipped ones.
 
 | # | condition | g1 → g2 |
 |---|---|---|
@@ -38,7 +46,7 @@ last 5 control steps.
 | 2 | the hand is on the box at the top of the tower (or on a box resting on it) | pre_retreat until the fingers are open (mean flexion error < 0.06 rad), then pre_return → pre_descend(next) |
 | 0 | every box is placed or lost | pre_return (terminal, g2 invalid); pre_retreat first if the fingers are still opening at the tower |
 | 3 | hand touching a tower box, or low (≥ 4 cm below the return height) within 6 cm of the tower top | pre_retreat while opening around the top box, else pre_return → pre_descend(next) |
-| 4 | the active box = first in order not placed / pending / lost: wrist ≤ 7 mm from the grasp pose, or the fingers touching it at grasp height / grasp point ≤ 1.5 cm xy at or below clearance / else | pre_lift → pre_transport / pre_close → pre_lift / pre_descend → pre_close |
+| 4 | the active box = first in order not placed / pending / lost (upright before tipped): wrist ≤ 7 mm from the grasp pose, or the fingers touching it at grasp height / grasp point ≤ 1.5 cm xy at or below clearance / else | pre_lift → pre_transport / pre_close → pre_lift / pre_descend → pre_close |
 
 - **Hysteresis.** A forward transition (later stage, or pre_return → pre_descend) is immediate. A backward
   one needs 2 consecutive blocks. Thresholds have enter/stay bands (`rules.Bands`).
@@ -53,8 +61,11 @@ last 5 control steps.
   - place target = the live top box (or the zone centre).
 - **Postures.** Closed hands and box-in-hand offsets use the calibrated medians, or the live posture and
   offset while the box is gripped.
-- **Events** (logging and flags only): drop, grasp_fail, collapse, misplaced, hand_tower, lost, stall
-  (> 40 blocks with the same g1).
+- **Events** (logging and flags only): drop, grasp_fail, collapse, misplaced, hand_tower, lost, tipped
+  (came to rest tipped where it can be re-grasped), stall (> 40 blocks with the same g1). A box that tips
+  in the air logs lost and then tipped once it rests on the table.
+- **Tuning.** `evaluate.py --rule-bands JSON` overrides any `rules.Bands` field for one run (recorded in
+  `report.json` as `rule_bands`).
 - **Flags.** bit0 = a failure event happened earlier in the episode. bit1 = recovering: the active box had a
   failure, or the hand-agnostic tower is below its maximum. bit2 = driven by a subgoal network.
 
@@ -175,9 +186,13 @@ $PY -m assignment.training.subgoal.pack dataset/subgoal/c0-a --out dataset/subgo
 - Use the R2/R3 config.
 - An interrupted batch keeps its finished part files. `pack` reads them even without manifest lines.
 
-After training (stage 4, `train_subgoal.py`, another session), evaluate the network with
-`--kind subgoal --subgoal-net checkpoints/subgoal/<run>/best.pt --rule-labels`. The online subgoal error then
-appears in `result.txt` as "Driving subgoal vs rule g1".
+Stage 4 (2026-12-07): `train_subgoal.py` trains the g1-only network (`subgoal_net.py`, schema
+`subgoal-net-v2`). It takes the current and C−1 previous latents and regresses the rule's next subgoal
+latent g1 with a plain L2 loss. It has no g2 head, no dropout and no loss weights, and uses a fixed optimizer.
+`--context --width --depth --steps --batch --lr --fraction` are the only knobs, and `best.pt` has the lowest val
+loss. That is the R2d configuration (`min` scoring, policy goal g1), where g2 is never used. Evaluate the network
+with `--kind subgoal --subgoal-net checkpoints/subgoal/<run>/best.pt --rule-labels`. The online subgoal error
+then appears in `result.txt` as "Driving subgoal vs rule g1". Commands: MEMO.md §5 "Two parallel lines".
 
 ## Smoke tests (2026-12-05, Claude)
 

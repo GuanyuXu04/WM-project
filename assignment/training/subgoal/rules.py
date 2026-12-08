@@ -15,6 +15,9 @@ Keyframe types are labels.py's (same meaning as the scripted keyframes), without
 
 Per block (priorities, first match wins; P = debounced predicates, >= 3 of the last 5 control steps):
   0  every box placed (tower or pending) or lost          -> pre_return (terminal; g2 invalid)
+     lost = on the floor, off the table, or tipped where it cannot be re-grasped (not resting on the table,
+     or touching a tower box). A tipped box resting on the table away from the tower is re-grasped after
+     every upright box (Bands.retry_tipped; rules v1 skipped all tipped boxes).
   1  a box is held (lifted in the hand) or gripped off the tower: it is the active box
        xy within place band of the live tower top          -> pre_release -> pre_retreat
        box centre near clearance                           -> pre_lower   -> pre_release
@@ -25,14 +28,16 @@ Per block (priorities, first match wins; P = debounced predicates, >= 3 of the l
        open                                                -> pre_return  -> pre_descend(next)
      (release-type goals are never issued before support contact)
   3  hand touching a tower box, or low near the tower      -> pre_return -> pre_descend(next)
-  4  active box = first in controller order (height, -mass) not placed/pending/lost
+  4  active box = first in controller order (height, -mass) not placed/pending/lost, upright boxes before
+     tipped ones
        wrist within ~1 cm of the grasp pose                -> pre_lift    -> pre_transport
        grasp point within ~1.5 cm xy and at/below clearance -> pre_close  -> pre_lift
        else                                                -> pre_descend -> pre_close
 Targets follow FeedbackStackController (cube_pick/mixed_feedback.py): clearance = max(.18, top + h + .06)
 for the box centre, wrist = p - R.center, return height clearance + .04; the place target is the live top
 box. Closed-hand postures and box-in-hand offsets come from grasp_postures.json (the live ones while a box
-is gripped).
+is gripped). h is the box's height as it lies (its extent along the body axis closest to vertical): a tall
+box on its side is grasped, carried and placed like a box of its side length, and stays on its side.
 
 Synthesis (S1): a persistent scratch MjData per episode, mj_copyData from the live data, the hand / moved
 box set to the target, kinematics only, rendered by the env's own 128 px renderer (same cameras, options
@@ -40,7 +45,7 @@ and lights as the observation). The live state is never touched; with no edits t
 observation bit for bit (under --msaa 2).
 """
 from collections import Counter
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 
 import numpy as np
@@ -57,8 +62,8 @@ GAP2 = 39.6                 # median squared latent gap between consecutive scri
 PENDING_STEPS = 20
 STALL_BLOCKS = 40
 TABLE_HALF = (.40, .30)
-EVENTS = ('drop', 'grasp_fail', 'collapse', 'misplaced', 'hand_tower', 'lost', 'stall')
-FAILURES = ('drop', 'grasp_fail', 'collapse', 'misplaced', 'lost')
+EVENTS = ('drop', 'grasp_fail', 'collapse', 'misplaced', 'hand_tower', 'lost', 'tipped', 'stall')
+FAILURES = ('drop', 'grasp_fail', 'collapse', 'misplaced', 'lost', 'tipped')
 POST_FAILURE, RECOVERY, NET_DRIVEN = 1, 2, 4      # flags bits (save-latents)
 
 
@@ -73,8 +78,18 @@ class Bands:
     near_tower_xy: float = .06           # grasp point near the tower top (rule 3)
     finger_open: float = .06             # mean |q - open| over flexion joints: fingers open
     finger_settle: float = .03           # max finger change over one block: fingers stopped closing
-    tip_deg: float = 25.                 # a resting box tilted more than this is tipped (skipped)
+    tip_deg: float = 25.                 # a resting box tilted more than this is tipped
+    retry_tipped: bool = True            # re-grasp tipped boxes resting on the table away from the tower, after
+                                         # the upright ones (False: skip every tipped box as lost, as v1 did)
     debounce: tuple = (3, 5)             # predicate true in >= 3 of the last 5 control steps
+
+    @classmethod
+    def from_dict(cls, d):
+        """Bands with the fields in d replaced (JSON lists become tuples); unknown keys are an error."""
+        unknown = set(d or {})-set(cls.__dataclass_fields__)
+        if unknown:
+            raise ValueError(f'unknown rules.Bands fields: {sorted(unknown)}')
+        return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in (d or {}).items()})
 
 
 def _quat_mat(q):
@@ -89,6 +104,40 @@ def flat_quat(q):
     R = _quat_mat(np.asarray(q, float))
     yaw = math.atan2(R[1, 0], R[0, 0])
     return np.array([math.cos(yaw/2), 0., 0., math.sin(yaw/2)])
+
+
+def up_axis(q):
+    """Index of the body axis closest to vertical."""
+    return int(np.argmax(np.abs(_quat_mat(np.asarray(q, float))[2])))
+
+
+def rest_quat(q):
+    """q set down flat on the face it is closest to resting on: the body axis closest to vertical made
+    exactly vertical by the smallest rotation. An upright box (body z up) gets flat_quat(q)."""
+    q = np.asarray(q, float)
+    R = _quat_mat(q)
+    k = int(np.argmax(np.abs(R[2])))
+    if k == 2:
+        return flat_quat(q)
+    a = R[:, k]*np.sign(R[2, k])                 # that axis in the world, pointing up
+    v = np.array([a[1], -a[0], 0.])              # a x z: rotation axis taking a onto z
+    s, c = float(np.linalg.norm(v)), float(a[2])
+    if s < 1e-9:
+        return q/np.linalg.norm(q)
+    v /= s
+    K = np.array([[0, -v[2], v[1]], [v[2], 0, -v[0]], [-v[1], v[0], 0]])
+    M = (np.eye(3)+s*K+(1-c)*K@K)@R
+    w = math.sqrt(max(0., 1+np.trace(M)))/2
+    if w > 1e-6:
+        out = np.array([w, (M[2, 1]-M[1, 2])/(4*w), (M[0, 2]-M[2, 0])/(4*w), (M[1, 0]-M[0, 1])/(4*w)])
+    else:                                        # 180-degree rotation
+        i = int(np.argmax(np.diag(M)))
+        j, l = (i+1) % 3, (i+2) % 3
+        x = math.sqrt(max(0., 1+M[i, i]-M[j, j]-M[l, l]))/2
+        out = np.zeros(4)
+        out[1+i], out[1+j], out[1+l] = x, (M[j, i]+M[i, j])/(4*x), (M[l, i]+M[i, l])/(4*x)
+        out[0] = (M[l, j]-M[j, l])/(4*x)
+    return out/np.linalg.norm(out)
 
 
 @dataclass
@@ -122,27 +171,35 @@ class Scene:
     def height(self, b):
         return float(self.objects[b].size[2])
 
+    def spec(self, b, height=None):
+        """Box b's spec as it lies: a tall box on its side is posed like a box of its side length."""
+        s = self.objects[b]
+        if height is None or abs(height-s.size[2]) < 1e-6:
+            return s
+        return replace(s, size=(s.size[0], s.size[1], float(height)))
+
     def offset(self, b):
         """Grasp centre minus wrist (profile formula)."""
         return self.rotation@self.profiles[b]['center']
 
-    def box_offset(self, b, kf_type):
-        """Box centre minus wrist at keyframe kf_type (calibrated; profile formula as fallback)."""
+    def box_offset(self, b, kf_type, height=None):
+        """Box centre minus wrist at keyframe kf_type (calibrated; profile formula as fallback); height: the
+        box's height as it lies (None: upright)."""
         if self.postures is not None:
-            o = self.postures.box_offset(self.objects[b], kf_type)
+            o = self.postures.box_offset(self.spec(b, height), kf_type)
             if o is not None:
                 return o
         return self.offset(b)
 
-    def fingers(self, b, kf_type):
+    def fingers(self, b, kf_type, height=None):
         if self.postures is not None:
-            f = self.postures.fingers(self.objects[b], kf_type)
+            f = self.postures.fingers(self.spec(b, height), kf_type)
             if f is not None:
                 return f
         return self.profiles[b]['closed' if kf_type in CLOSED_TYPES else 'open']
 
-    def clearance(self, b, top):
-        return max(.18, top+self.height(b)+.06)
+    def clearance(self, b, top, height=None):
+        return max(.18, top+(self.height(b) if height is None else height)+.06)
 
 
 @dataclass
@@ -157,7 +214,9 @@ class State:
     members: np.ndarray         # support_tower membership (hand-agnostic), minus the box being placed
     official: np.ndarray        # signals.tower membership (hands-free, the evaluator's count)
     pending: np.ndarray         # resting on a tower box, hand left it <= PENDING_STEPS ago
-    lost: np.ndarray            # ground contact, off the table, or tipped
+    lost: np.ndarray            # ground contact, off the table, or tipped where it cannot be re-grasped
+    tipped: np.ndarray          # tipped, resting on the table away from the tower: re-grasped after upright boxes
+    height: np.ndarray          # (N,) height as it lies: size along the body axis closest to vertical
     on_support: np.ndarray      # the box being placed: top of the support tower with the hand on it
     placed: np.ndarray          # members | pending
     top: object                 # index of the highest placed box (None: empty zone)
@@ -231,11 +290,13 @@ def predicates(rows, qpos, scene):
                  | (bounds[:, 0, 2] < -.02))
     cos_tip = math.cos(math.radians(bands.tip_deg))
     tipped = np.zeros(n, bool)
+    height = np.zeros(n)
     for i in range(n):
         R = _quat_mat(pose[i, 3:])
         spec = scene.objects[i]
         upright = abs(R[2, 2]) if not math.isclose(spec.size[0], spec.size[2]) else np.abs(R[2]).max()
         tipped[i] = upright < cos_tip
+        height[i] = spec.size[int(np.argmax(np.abs(R[2])))]
     contacts = np.asarray(row['object_contacts']) > 0
     support = np.asarray(row['object_support']) > 0
     recent = np.stack([r['object_hand_contacts'] > 0 for r in rows[-(PENDING_STEPS+1):]]).any(0)
@@ -260,7 +321,6 @@ def predicates(rows, qpos, scene):
     on_support = np.zeros(n, bool)
     if placing is not None:
         members[placing] = False
-    lost = ground | off_table | (tipped & ~held & ~members & ~grip)
     member_ids = list(np.flatnonzero(members))
     pending = np.array([not members[i] and i != placing and not touch_now[i] and not held[i] and recent[i]
                         and on_box(i, member_ids) for i in range(n)])
@@ -273,13 +333,25 @@ def predicates(rows, qpos, scene):
         placing = hand_on[0] if hand_on else None
     if placing is not None:
         on_support[placing] = True
+    # tipped and free (not in the hand, not on the tower): re-grasp it if it rests on the table away from the
+    # tower (touching a tower box it is wedged or leaning, and grasping it would pull the tower down)
+    if bands.retry_tipped:
+        down = tipped & ~held & ~grip & ~members & ~placed & ~on_support
+        on_table = _debounced(rows, lambda r: r['object_table_contacts'] > 0, bands)
+        near = _debounced(rows, lambda r: np.asarray(r['object_contacts']) > 0, bands)
+        at_tower = near[:, placed | on_support].any(1)
+        retry = down & on_table & ~at_tower & ~ground & ~off_table
+        lost = ground | off_table | (down & ~retry)
+    else:                                        # rules v1: every tipped box is lost
+        retry = np.zeros(n, bool)
+        lost = ground | off_table | (tipped & ~held & ~members & ~grip)
     top_height = float(tops[top]) if top is not None else 0.
     target_xy = pose[top, :2].copy() if top is not None else scene.goal.copy()
     qpos = np.asarray(qpos, float)
     return State(pose=pose, bounds=bounds, held=held, grip=grip, touch=touch, touch_now=touch_now, members=members,
-                 official=official, pending=pending, lost=lost, on_support=on_support, placed=placed, top=top,
-                 top_height=top_height, target_xy=target_xy, wrist=qpos[scene.qids[:3]].copy(),
-                 fingers=qpos[scene.qids[3:]].copy())
+                 official=official, pending=pending, lost=lost, tipped=retry, height=height, on_support=on_support,
+                 placed=placed, top=top, top_height=top_height, target_xy=target_xy,
+                 wrist=qpos[scene.qids[:3]].copy(), fingers=qpos[scene.qids[3:]].copy())
 
 
 @dataclass
@@ -321,9 +393,11 @@ def _band(pair, staying):
 
 
 def next_box(state, scene, exclude=()):
-    for b in scene.order:
-        if b not in exclude and not state.placed[b] and not state.lost[b]:
-            return b
+    """First box in controller order that is not placed or lost: upright boxes first, then tipped ones."""
+    for tipped in (False, True):
+        for b in scene.order:
+            if b not in exclude and not state.placed[b] and not state.lost[b] and bool(state.tipped[b]) == tipped:
+                return b
     return None
 
 
@@ -354,7 +428,7 @@ def raw_decision(state, scene, memory):
             if not settled and not _in(prev, ('pre_transport', 'pre_lower', 'pre_release'), b):
                 return 'pre_lift', b, 'grip_closing'
             return 'pre_transport', b, 'grip'
-        clearance = scene.clearance(b, state.top_height)
+        clearance = scene.clearance(b, state.top_height, state.height[b])
         d = float(np.linalg.norm(p[:2]-state.target_xy))
         if d <= _band(bands.place_xy, _in(prev, ('pre_release', 'pre_retreat'), b)) and \
                 state.bounds[b, 0, 2] > state.top_height-.005:
@@ -383,7 +457,8 @@ def raw_decision(state, scene, memory):
         hand = state.wrist+scene.offset(top)
         d_tower = float(np.linalg.norm(hand[:2]-state.target_xy))
         d_box = float(np.linalg.norm(state.wrist[:2]+scene.offset(active)[:2]-state.pose[active, :2]))
-        lowest = min(return_height(state, scene, top), scene.clearance(active, state.top_height)-scene.offset(active)[2])
+        lowest = min(return_height(state, scene, top),
+                     scene.clearance(active, state.top_height, state.height[active])-scene.offset(active)[2])
         low = state.wrist[2] < lowest-_band(bands.return_low, _in(prev, ('pre_return', 'pre_retreat')))
         touching = bool((state.touch & state.placed).any())
         if touching or (low and d_tower < bands.near_tower_xy and d_tower < d_box-.01):
@@ -394,13 +469,13 @@ def raw_decision(state, scene, memory):
     # 4: the next box in order
     b = active
     p = state.pose[b, :3]
-    grasp_wrist = p-scene.box_offset(b, 'pre_close')
+    grasp_wrist = p-scene.box_offset(b, 'pre_close', state.height[b])
     if np.linalg.norm(state.wrist-grasp_wrist) < _band(bands.grasp_pose, _in(prev, ('pre_lift',), b)):
         return 'pre_lift', b, 'at_grasp_pose'
     hand = state.wrist+scene.offset(b)
     if state.touch[b] and np.linalg.norm(hand[:2]-p[:2]) < .03 and abs(hand[2]-p[2]) < .03:
         return 'pre_lift', b, 'closing'           # fingers closing on the box (it may shift a little)
-    clearance = scene.clearance(b, state.top_height)
+    clearance = scene.clearance(b, state.top_height, state.height[b])
     if np.linalg.norm(hand[:2]-p[:2]) < _band(bands.grasp_xy, _in(prev, ('pre_close', 'pre_lift'), b)) and \
             hand[2] <= clearance+.01:
         return 'pre_close', b, 'over_box'
@@ -426,6 +501,8 @@ def _events(state, decision, memory, scene):
                 out.append(('drop', i))
             if state.lost[i] and not old.lost[i]:
                 out.append(('lost', i))
+            if state.tipped[i] and not old.tipped[i]:
+                out.append(('tipped', i))
             if old.pending[i] and not state.pending[i] and not state.members[i] and not state.touch_now[i]:
                 out.append(('misplaced', i))
             if old.placed[i] and not state.placed[i] and not state.touch[i] and not state.held[i] \
@@ -509,7 +586,7 @@ def _hand_closed(state, scene, b, kf_type):
     """Fingers and box offset (box - wrist) of a closed hand on box b: live while it is gripped."""
     if state.grip[b]:
         return state.fingers.copy(), state.pose[b, :3]-state.wrist
-    return scene.fingers(b, kf_type), scene.box_offset(b, kf_type)
+    return scene.fingers(b, kf_type, state.height[b]), scene.box_offset(b, kf_type, state.height[b])
 
 
 def _top_after(state, scene, after):
@@ -519,7 +596,7 @@ def _top_after(state, scene, after):
         return top
     if after.type in ('pre_release', 'pre_retreat', 'pre_return'):
         for mb, mp, _ in after.moves:
-            top = max(top, float(mp[2])+scene.height(mb)/2)
+            top = max(top, float(mp[2])+state.height[mb]/2)
         if state.on_support[after.box]:
             top = max(top, float(state.bounds[after.box, 1, 2]))
     return top
@@ -533,12 +610,13 @@ def target_spec(kf_type, b, state, scene, after=None):
     moved = {m[0]: (np.asarray(m[1]), np.asarray(m[2])) for m in (after.moves if after is not None else ())}
     pos_b = moved[b][0] if b in moved else pose[b, :3]
     top_height = _top_after(state, scene, after)
+    h = state.height[b]                # as it lies: a tall box on its side keeps lying on its side
     if kf_type == 'pre_descend':
-        c = scene.clearance(b, top_height)
+        c = scene.clearance(b, top_height, h)
         wrist = np.r_[pos_b[:2], c]-scene.offset(b)
-        return KeyframeSpec(kf_type, b, wrist, scene.fingers(b, kf_type))
+        return KeyframeSpec(kf_type, b, wrist, scene.fingers(b, kf_type, h))
     if kf_type == 'pre_close':
-        return KeyframeSpec(kf_type, b, pos_b-scene.box_offset(b, kf_type), scene.fingers(b, kf_type))
+        return KeyframeSpec(kf_type, b, pos_b-scene.box_offset(b, kf_type, h), scene.fingers(b, kf_type, h))
     if kf_type == 'pre_lift':
         fingers, off = _hand_closed(state, scene, b, kf_type)
         return KeyframeSpec(kf_type, b, pos_b-off, fingers)
@@ -546,27 +624,27 @@ def target_spec(kf_type, b, state, scene, after=None):
         fingers, off = _hand_closed(state, scene, b, kf_type)
         top = state.top_height
         if kf_type == 'pre_release':
-            target = np.r_[state.target_xy, top+scene.height(b)/2]
-            quat = flat_quat(quat)
+            target = np.r_[state.target_xy, top+h/2]
+            quat = rest_quat(quat)
         else:
             xy = pose[b, :2] if kf_type == 'pre_transport' else state.target_xy
-            target = np.r_[xy, scene.clearance(b, top)]
+            target = np.r_[xy, scene.clearance(b, top, h)]
         return KeyframeSpec(kf_type, b, target-off, fingers, ((b, target, quat),))
     if kf_type == 'pre_retreat':
-        fingers = scene.fingers(b, kf_type)
+        fingers = scene.fingers(b, kf_type, h)
         if after is not None:          # after pre_release: box on the tower, wrist where it let go
             return KeyframeSpec(kf_type, b, after.wrist.copy(), fingers, after.moves)
         if state.on_support[b] or state.placed[b]:
             return KeyframeSpec(kf_type, b, state.wrist.copy(), fingers)
-        target = np.r_[state.target_xy, state.top_height+scene.height(b)/2]
-        return KeyframeSpec(kf_type, b, target-scene.box_offset(b, kf_type), fingers, ((b, target, flat_quat(quat)),))
+        target = np.r_[state.target_xy, state.top_height+h/2]
+        return KeyframeSpec(kf_type, b, target-scene.box_offset(b, kf_type, h), fingers, ((b, target, rest_quat(quat)),))
     if kf_type == 'pre_return':
         xy = after.wrist[:2] if after is not None else state.wrist[:2]
         top = top_height
         if state.on_support[b]:
             top = max(top, float(state.bounds[b, 1, 2]))
         z = return_height(state, scene, b, top)
-        return KeyframeSpec(kf_type, b, np.r_[xy, z], scene.fingers(b, kf_type), after.moves if after else ())
+        return KeyframeSpec(kf_type, b, np.r_[xy, z], scene.fingers(b, kf_type, h), after.moves if after else ())
     raise ValueError(kf_type)
 
 

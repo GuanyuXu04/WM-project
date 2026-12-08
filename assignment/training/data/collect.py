@@ -7,6 +7,8 @@ Example:
   python -m assignment.training.data.collect --out bc-noise-4cube-20k --source bc \
     --checkpoints checkpoints/bc/step-050000.pt --execute 5 --stop-count 4 --max-steps 1795 \
     --conditions 'iid:0.005-0.2,log,z=0.1' --scenes 20000 --start-seed 400000
+--speed K (scripted source) multiplies the scripted controller's free-space wrist step limits by K
+(scripted.ScriptedStackPolicy).
 """
 import argparse
 from collections import Counter, defaultdict
@@ -116,6 +118,8 @@ def main():
     parser.add_argument('--split', choices=['train', 'val', 'test'], default=None,
                         help='Keep only scene seeds of this split')
     parser.add_argument('--conditions', nargs='+', default=['nominal', 'iid:0.1', 'ou:0.1:0.9'])
+    parser.add_argument('--speed', type=float, default=1.,
+                        help='Scripted source: free-space wrist speed factor (clear/approach/transport/retreat)')
     parser.add_argument('--repeats', type=int, default=1, help='Noise draws per scene and noisy condition')
     parser.add_argument('--curriculum-starts', type=int, default=0,
                         help='Extra episodes per policy starting from recorded scripted states')
@@ -141,6 +145,8 @@ def main():
             continue
         for text in args.conditions:
             name, policy, noise = parse_condition(text)
+            if args.speed != 1:
+                policy['speed'] = args.speed
             for teacher in policies:
                 stochastic = noise['kind'] != 'none' or policy['variation'] or policy['sweep']
                 for repeat in range(args.repeats if stochastic else 1):
@@ -171,7 +177,7 @@ def main():
                                          resolution=args.resolution, rgb_every=args.rgb_every,
                                          time_limit=args.time_limit,
                                          provenance=dict(repeat=repeat, **({} if teacher is None else teacher[1]))))
-    settings = dict(source=args.source, scenes=args.scenes, start_seed=args.start_seed, split=args.split,
+    settings = dict(source=args.source, scenes=args.scenes, start_seed=args.start_seed, split=args.split, speed=args.speed,
                     conditions=args.conditions, curriculum_starts=args.curriculum_starts,
                     start_data=[str(p) for p in args.start_data], repeats=args.repeats, resolution=args.resolution,
                     rgb_every=args.rgb_every, time_limit=args.time_limit, rendered=not args.no_render,
