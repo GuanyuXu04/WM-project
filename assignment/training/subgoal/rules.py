@@ -33,6 +33,15 @@ Per block (priorities, first match wins; P = debounced predicates, >= 3 of the l
        wrist within ~1 cm of the grasp pose                -> pre_lift    -> pre_transport
        grasp point within ~1.5 cm xy and at/below clearance -> pre_close  -> pre_lift
        else                                                -> pre_descend -> pre_close
+Variants (Bands; the defaults above are rules v2 = R2d):
+  order   'controller' (height, -mass) | 'nearest' (box nearest the grasp point, a tie within order_tie m going
+          to the smaller y) | 'short_nearest' (short boxes first, then nearest). Mass is invisible in the latent
+          (MEMO F15); 'nearest' needs only the hand and box positions (F17).
+  design  'kf8' (above) | 'pp4' approach, grasp (box lifted lift_kf), carry, place (box on the tower, hand open
+          and raised raise_kf) | 'pp2' grasp, place. See pp_decision; they reuse the kf8 type names.
+  switching  'v2' (above: contact grip + settled fingers, 7 mm grasp pose, support contact, fully open fingers) |
+          'v3' every kf8 switch fires once its keyframe is reached, judged on geometry and finger closure, with a
+          reopen exit for a hand closed beside the box (see raw_decision; MEMO F20).
 Targets follow FeedbackStackController (cube_pick/mixed_feedback.py): clearance = max(.18, top + h + .06)
 for the box centre, wrist = p - R.center, return height clearance + .04; the place target is the live top
 box. Closed-hand postures and box-in-hand offsets come from grasp_postures.json (the live ones while a box
@@ -65,6 +74,14 @@ TABLE_HALF = (.40, .30)
 EVENTS = ('drop', 'grasp_fail', 'collapse', 'misplaced', 'hand_tower', 'lost', 'tipped', 'stall')
 FAILURES = ('drop', 'grasp_fail', 'collapse', 'misplaced', 'lost', 'tipped')
 POST_FAILURE, RECOVERY, NET_DRIVEN = 1, 2, 4      # flags bits (save-latents)
+ORDERS = ('controller', 'nearest', 'short_nearest')
+DESIGNS = ('kf8', 'pp4', 'pp2')
+SWITCHING = ('v2', 'v3')
+SHORT_M = .07               # 'short_nearest': a box lower than this as it lies is short (55 vs 85 mm)
+# g2 after g1, per design ('pre_return' is followed by the first type of the next box, FIRST)
+NEXT_BY = dict(kf8=NEXT, pp4=dict(pre_descend='pre_transport', pre_transport='pre_lower', pre_lower='pre_return'),
+               pp2=dict(pre_transport='pre_return'))
+FIRST = dict(kf8='pre_descend', pp4='pre_descend', pp2='pre_transport')
 
 
 @dataclass
@@ -82,6 +99,31 @@ class Bands:
     retry_tipped: bool = True            # re-grasp tipped boxes resting on the table away from the tower, after
                                          # the upright ones (False: skip every tipped box as lost, as v1 did)
     debounce: tuple = (3, 5)             # predicate true in >= 3 of the last 5 control steps
+    order: str = 'controller'            # next box: 'controller' = (height, -mass), the scripted controller's order;
+                                         # 'nearest' = the table box nearest the grasp point, a tie (the two nearest
+                                         # within order_tie) going to the smaller y; 'short_nearest' = short boxes
+                                         # (as they lie) first, then 'nearest'. Upright boxes always before tipped.
+    order_tie: float = .05               # m: distance difference below which the two nearest boxes tie
+    design: str = 'kf8'                  # keyframes: 'kf8' the 8 types below; 'pp4' approach, grasp, carry, place;
+                                         # 'pp2' grasp, place (see pp_decision)
+    lift_kf: float = .03                 # pp grasp keyframe: box bottom this high above the table, hand closed
+    raise_kf: float = .04                # pp place keyframe: open hand this far above its release pose
+    switching: str = 'v2'                # kf8 switches: 'v2' contact and velocity tests (R2d); 'v3' every switch fires
+                                         # when its keyframe is reached, judged on geometry and finger closure (F20)
+    grasp_pose3: tuple = (.012, .02)     # v3: wrist at the grasp pose (pre_lift; v2 uses grasp_pose)
+    closed: tuple = (.85, .70)           # v3: finger closure (0 open profile, 1 closed-on-box posture) counted as
+                                         # closed; c0: carried boxes 0.84-0.95 at p5, v2's lift switch median 0.98
+    opened: float = .5                   # v3: closure at or below this counts as released (v2's release median 0.26)
+    set_down: tuple = (.006, .015)       # v3: box bottom this close above the tower top (and within place_xy[1] of it
+                                         # in xy) counts as set down: release
+
+    def __post_init__(self):
+        if self.order not in ORDERS:
+            raise ValueError(f'Bands.order must be one of {ORDERS}, got {self.order!r}')
+        if self.design not in DESIGNS:
+            raise ValueError(f'Bands.design must be one of {DESIGNS}, got {self.design!r}')
+        if self.switching not in SWITCHING:
+            raise ValueError(f'Bands.switching must be one of {SWITCHING}, got {self.switching!r}')
 
     @classmethod
     def from_dict(cls, d):
@@ -392,18 +434,54 @@ def _band(pair, staying):
     return pair[1] if staying else pair[0]
 
 
+def grasp_distance(state, scene, b):
+    """xy distance from the hand's grasp point (wrist + profile centre) to box b."""
+    return float(np.linalg.norm(state.wrist[:2]+scene.offset(b)[:2]-state.pose[b, :2]))
+
+
 def next_box(state, scene, exclude=()):
-    """First box in controller order that is not placed or lost: upright boxes first, then tipped ones."""
+    """The next box to grasp among those not placed or lost, upright boxes before tipped ones, by Bands.order:
+    'controller' the first in (height, -mass) order; 'nearest' the one nearest the grasp point (a tie within
+    order_tie goes to the smaller y); 'short_nearest' short boxes (as they lie) first, then nearest."""
+    order = scene.bands.order
     for tipped in (False, True):
-        for b in scene.order:
-            if b not in exclude and not state.placed[b] and not state.lost[b] and bool(state.tipped[b]) == tipped:
-                return b
+        cand = [b for b in scene.order if b not in exclude and not state.placed[b] and not state.lost[b]
+                and bool(state.tipped[b]) == tipped]
+        if not cand:
+            continue
+        if order == 'controller':
+            return cand[0]
+        if order == 'short_nearest':
+            cand = [b for b in cand if state.height[b] < SHORT_M] or cand
+        d = np.array([grasp_distance(state, scene, b) for b in cand])
+        k = np.argsort(d, kind='stable')
+        if len(cand) > 1 and d[k[1]]-d[k[0]] < scene.bands.order_tie:
+            a, c = cand[k[0]], cand[k[1]]
+            return a if state.pose[a, 1] <= state.pose[c, 1] else c
+        return cand[k[0]]
     return None
 
 
 def fingers_open(state, scene, b):
     f = scene.finger_flex
     return float(np.abs(state.fingers[f]-scene.profiles[b]['open'][f]).mean()) < scene.bands.finger_open
+
+
+def closure(state, scene, b):
+    """Finger closure for box b: 0 = its open profile, 1 = its calibrated closed-on-box posture (least-squares
+    projection over the flexion joints; above 1 = squeezing harder, or closed on nothing)."""
+    f = scene.finger_flex
+    o = np.asarray(scene.profiles[b]['open'], float)[f]
+    d = np.asarray(scene.fingers(b, 'pre_lift', state.height[b]), float)[f]-o
+    den = float(d@d)
+    return float((state.fingers[f]-o)@d/den) if den > 1e-9 else 0.
+
+
+def released(state, scene, b):
+    """The hand has let go of box b: v2 fingers back at the open profile; v3 closure at or below Bands.opened."""
+    if scene.bands.switching == 'v3':
+        return closure(state, scene, b) <= scene.bands.opened
+    return fingers_open(state, scene, b)
 
 
 def return_height(state, scene, b, top_height=None):
@@ -413,8 +491,16 @@ def return_height(state, scene, b, top_height=None):
 
 
 def raw_decision(state, scene, memory):
-    """(type, box, rule) before hysteresis."""
+    """(type, box, rule) before hysteresis. Bands.switching 'v3' changes four tests (MEMO F20), so that reaching a
+    keyframe always fires its switch and every test is something the image shows:
+      grasp pose      wrist within grasp_pose3 (1.2 cm) instead of grasp_pose (7 mm)
+      closed          finger closure >= closed (0.85) -> pre_transport (lift), instead of a contact grip plus
+                      settled fingers; closed but off the grasp pose and not holding the box -> pre_close (reopen)
+      set down        a box in the hand with its bottom within set_down of the tower top (xy within place_xy[1])
+                      -> release, instead of waiting for the support contact
+      released        closure <= opened (0.5) instead of fingers back at the open profile"""
     bands, prev = scene.bands, memory.prev
+    v3 = bands.switching == 'v3'
     n = len(state.pose)
     # 1: a box in the hand (lifted, or gripped and not resting on the tower / zone)
     in_hand = [i for i in range(n) if not state.placed[i] and not state.lost[i] and not state.on_support[i]
@@ -422,6 +508,13 @@ def raw_decision(state, scene, memory):
     if in_hand:
         b = max(in_hand, key=lambda i: (state.held[i], state.pose[i, 2]))
         p = state.pose[b, :3]
+        if v3 and float(np.linalg.norm(p[:2]-state.target_xy)) <= bands.place_xy[1] and \
+                state.bounds[b, 0, 2]-state.top_height <= _band(bands.set_down, _in(prev, ('pre_retreat', 'pre_return'), b)):
+            return ('pre_return', b, 'released') if released(state, scene, b) else ('pre_retreat', b, 'set_down')
+        if not state.held[b] and v3:   # gripped, still resting on the table: lift once the fingers are closed
+            if closure(state, scene, b) >= _band(bands.closed, _in(prev, ('pre_transport', 'pre_lower', 'pre_release'), b)):
+                return 'pre_transport', b, 'closed'
+            return 'pre_lift', b, 'grip_closing'
         if not state.held[b]:      # gripped, still resting on the table
             settled = memory.fingers_prev is None or \
                 np.abs(state.fingers-memory.fingers_prev)[scene.finger_flex].max() < bands.finger_settle
@@ -440,14 +533,14 @@ def raw_decision(state, scene, memory):
     placing = np.flatnonzero(state.on_support)
     if len(placing):
         b = int(placing[0])
-        if state.grip[b] or not fingers_open(state, scene, b):
+        if (not released(state, scene, b)) if v3 else (state.grip[b] or not fingers_open(state, scene, b)):
             return 'pre_retreat', b, 'placing'
         return 'pre_return', b, 'released'
     # 0: everything placed or lost
     active = next_box(state, scene)
     if active is None:
         top = state.top if state.top is not None else scene.order[-1]
-        if state.top is not None and not fingers_open(state, scene, top) and \
+        if state.top is not None and not released(state, scene, top) and \
                 state.wrist[2]+scene.offset(top)[2] < state.top_height:
             return 'pre_retreat', top, 'done_opening'
         return 'pre_return', top, 'done'
@@ -463,18 +556,29 @@ def raw_decision(state, scene, memory):
         touching = bool((state.touch & state.placed).any())
         if touching or (low and d_tower < bands.near_tower_xy and d_tower < d_box-.01):
             # still around the top box with the fingers opening: finish letting go first
-            if not fingers_open(state, scene, top) and hand[2] < state.top_height:
+            if not released(state, scene, top) and hand[2] < state.top_height:
                 return 'pre_retreat', top, 'opening_at_tower'
             return 'pre_return', top, 'hand_tower' if touching else 'low_near_tower'
     # 4: the next box in order
     b = active
     p = state.pose[b, :3]
     grasp_wrist = p-scene.box_offset(b, 'pre_close', state.height[b])
-    if np.linalg.norm(state.wrist-grasp_wrist) < _band(bands.grasp_pose, _in(prev, ('pre_lift',), b)):
-        return 'pre_lift', b, 'at_grasp_pose'
     hand = state.wrist+scene.offset(b)
-    if state.touch[b] and np.linalg.norm(hand[:2]-p[:2]) < .03 and abs(hand[2]-p[2]) < .03:
-        return 'pre_lift', b, 'closing'           # fingers closing on the box (it may shift a little)
+    if v3:
+        c = closure(state, scene, b)
+        closed = c >= _band(bands.closed, _in(prev, ('pre_transport',), b))
+        near = np.linalg.norm(hand[:2]-p[:2]) < .03 and abs(hand[2]-p[2]) < .03
+        if np.linalg.norm(state.wrist-grasp_wrist) < _band(bands.grasp_pose3, _in(prev, ('pre_lift', 'pre_transport'), b)):
+            return ('pre_transport', b, 'closed') if closed else ('pre_lift', b, 'at_grasp_pose')
+        if near and closed:                       # closed off the grasp pose, box not in the hand: open, retry
+            return 'pre_close', b, 'reopen'
+        if near and c > .3:
+            return 'pre_lift', b, 'closing'       # fingers closing on the box (it may shift a little)
+    else:
+        if np.linalg.norm(state.wrist-grasp_wrist) < _band(bands.grasp_pose, _in(prev, ('pre_lift',), b)):
+            return 'pre_lift', b, 'at_grasp_pose'
+        if state.touch[b] and np.linalg.norm(hand[:2]-p[:2]) < .03 and abs(hand[2]-p[2]) < .03:
+            return 'pre_lift', b, 'closing'       # fingers closing on the box (it may shift a little)
     clearance = scene.clearance(b, state.top_height, state.height[b])
     if np.linalg.norm(hand[:2]-p[:2]) < _band(bands.grasp_xy, _in(prev, ('pre_close', 'pre_lift'), b)) and \
             hand[2] <= clearance+.01:
@@ -482,12 +586,77 @@ def raw_decision(state, scene, memory):
     return 'pre_descend', b, 'approach'
 
 
-def _forward(new, old):
+def place_wrist(state, scene, b, box_pos):
+    """pp place keyframe wrist: open hand at box b's release pose (box centre box_pos), raised raise_kf."""
+    h = state.height[b]
+    return box_pos-scene.box_offset(b, 'pre_retreat', h)+np.r_[0., 0., scene.bands.raise_kf]
+
+
+def pp_decision(state, scene, memory):
+    """(type, box, rule) for the pick-and-place designs (Bands.design 'pp4' / 'pp2'), before hysteresis.
+
+    Two modes, from geometry the images show: a box lifted in the hand -> place it on the tower; otherwise
+    grasp the next box (next_box). Types reuse the kf8 names and their synthesis, with new targets for two:
+      pre_descend    approach: hand above the box at clearance, open                       (pp4 only)
+      pre_transport  grasp keyframe: box bottom lift_kf above the table in the closed hand, at its xy
+      pre_lower      carry: box above the tower at clearance                                (pp4 only)
+      pre_return     place keyframe: box on the tower, hand open and raised raise_kf above its release pose
+    Mode switches sit where a keyframe is reached, so a reached keyframe always changes the target: place
+    mode is entered once the gripped box is lifted to lift_kf - 5 mm (kept while it stays above 1 cm), and
+    left once the box rests on the tower and the open hand is back up near the place keyframe height.
+    """
+    bands, prev = scene.bands, memory.prev
+    four = bands.design == 'pp4'
+    n = len(state.pose)
+    lift = state.bounds[:, 0, 2]                 # box bottom above the table
+    carrying = ('pre_lower', 'pre_return')
+    in_hand = [i for i in range(n) if not state.placed[i] and not state.lost[i] and not state.on_support[i]
+               and (state.held[i] or state.grip[i])
+               and lift[i] >= (.01 if _in(prev, carrying, i) else bands.lift_kf-.005)]
+    if in_hand:
+        b = max(in_hand, key=lambda i: (state.held[i], state.pose[i, 2]))
+        if four and np.linalg.norm(state.pose[b, :2]-state.target_xy) > _band(bands.place_xy,
+                                                                              _in(prev, ('pre_return',), b)):
+            return 'pre_lower', b, 'carry'
+        return 'pre_return', b, 'place'
+    placing = np.flatnonzero(state.on_support)
+    if len(placing):                             # set down on the tower top, the hand still on it
+        return 'pre_return', int(placing[0]), 'placing'
+    gripped = [i for i in range(n) if state.grip[i] and not state.placed[i] and not state.lost[i]]
+    if gripped:                                  # closed on a box still (nearly) on the table: lift that one
+        return 'pre_transport', max(gripped, key=lambda i: lift[i]), 'gripped'
+    active = next_box(state, scene)
+    if state.top is not None:                    # just released: raise the open hand before moving on
+        top = state.top
+        kf_z = place_wrist(state, scene, top, state.pose[top, :3])[2]
+        low = state.wrist[2] < kf_z-(.005 if _in(prev, ('pre_return',), top) else .02)
+        d_tower = float(np.linalg.norm(state.wrist[:2]+scene.offset(top)[:2]-state.target_xy))
+        d_box = grasp_distance(state, scene, active) if active is not None else np.inf
+        touching = bool((state.touch & state.placed).any())
+        if touching or (low and d_tower < bands.near_tower_xy and d_tower < d_box-.01):
+            return 'pre_return', top, 'hand_tower' if touching else 'raise'
+    if active is None:
+        top = state.top if state.top is not None else scene.order[-1]
+        return 'pre_return', top, 'done'
+    b = active
+    if four:
+        hand = state.wrist+scene.offset(b)
+        clearance = scene.clearance(b, state.top_height, state.height[b])
+        near = grasp_distance(state, scene, b) < _band(bands.grasp_xy, _in(prev, ('pre_transport',), b)) and \
+            hand[2] <= clearance+.01
+        if not near:
+            return 'pre_descend', b, 'approach'
+    return 'pre_transport', b, 'grasp'
+
+
+def _forward(new, old, design='kf8'):
     if old is None:
         return True
     if new == old:
         return True
-    return STAGE[new[0]] > STAGE[old[0]] or (old[0] == 'pre_return' and new[0] == 'pre_descend')
+    if old[0] == 'pre_return' and new[0] == FIRST[design]:
+        return True
+    return STAGE[new[0]] > STAGE[old[0]]
 
 
 def _events(state, decision, memory, scene):
@@ -523,9 +692,10 @@ def classify(rows, qpos, scene, memory=None):
     event bookkeeping) and returns a Decision."""
     memory = memory if memory is not None else Memory()
     state = predicates(rows, qpos, scene)
-    t, b, rule = raw_decision(state, scene, memory)
+    design = scene.bands.design
+    t, b, rule = (raw_decision if design == 'kf8' else pp_decision)(state, scene, memory)
     new = (t, b)
-    if _forward(new, memory.prev):
+    if _forward(new, memory.prev, design):
         emit, memory.back = new, None
     else:
         count = memory.back[2]+1 if memory.back is not None and memory.back[:2] == new else 1
@@ -554,9 +724,9 @@ def classify(rows, qpos, scene, memory=None):
         if b2 is None or done:
             type2, box2, valid2 = type1, box1, False
         else:
-            type2, box2, valid2 = 'pre_descend', b2, True
+            type2, box2, valid2 = FIRST[design], b2, True
     else:
-        type2, box2, valid2 = NEXT[type1], box1, True
+        type2, box2, valid2 = NEXT_BY[design][type1], box1, True
     flags = (POST_FAILURE if memory.failed else 0) | \
         (RECOVERY if (box1 in memory.troubled or state.count < memory.max_count) else 0)
     memory.prev, memory.state_prev, memory.fingers_prev = emit, state, state.fingers.copy()
@@ -611,6 +781,20 @@ def target_spec(kf_type, b, state, scene, after=None):
     pos_b = moved[b][0] if b in moved else pose[b, :3]
     top_height = _top_after(state, scene, after)
     h = state.height[b]                # as it lies: a tall box on its side keeps lying on its side
+    if scene.bands.design != 'kf8' and kf_type == 'pre_transport':
+        # pp grasp keyframe: the box raised to lift_kf (bottom above the table) in the closed hand, same xy
+        fingers, off = _hand_closed(state, scene, b, kf_type)
+        target = np.r_[pos_b[:2], max(float(pos_b[2]), h/2+scene.bands.lift_kf)]
+        return KeyframeSpec(kf_type, b, target-off, fingers, ((b, target, quat),))
+    if scene.bands.design != 'kf8' and kf_type == 'pre_return':
+        # pp place keyframe: the box resting on the tower top, the hand open and raised above its release pose
+        fingers = scene.fingers(b, 'pre_retreat', h)
+        if state.placed[b] or state.on_support[b]:
+            box_pos, moves = pose[b, :3].copy(), ()
+        else:
+            box_pos = np.r_[state.target_xy, top_height+h/2]
+            moves = ((b, box_pos, rest_quat(quat)),)
+        return KeyframeSpec(kf_type, b, place_wrist(state, scene, b, box_pos), fingers, moves)
     if kf_type == 'pre_descend':
         c = scene.clearance(b, top_height, h)
         wrist = np.r_[pos_b[:2], c]-scene.offset(b)

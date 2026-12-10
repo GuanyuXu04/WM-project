@@ -3,14 +3,20 @@
 This is the lab notebook for this line of work. **Update it after every run, result or decision.**
 - Runbooks: `docs/GOAL_CONDITIONED_POLICY.md` (the policies), `docs/CLOSED_LOOP_SUBGOALS.md` (rule subgoals, DAgger data,
   simplified generator; written as the code lands), `docs/KEYFRAME_SUBGOAL_GENERATOR.md` (legacy generators v1/v2).
-- Last updated: 2026-12-07 21:30 EST. **G0 (F12, F13): it does not generalize, and half of its val loss is label
-  noise.**
-  - The val error (0.077 gap2) is only 12% below a 20-nearest-neighbour label average (0.088). The final model
-    memorizes the training tail. Predictions jitter along segments whose label does not change.
-  - Near-identical inputs carry labels that differ by 0.080 on average: a noise floor of ≈ 0.04. Mostly that is
-    the switch moment of rule phases (pre_lift ↔ pre_transport above all) and the next-box choice.
+- Last updated: 2026-12-10 20:15 EST (F21: rules v3 implemented, O7 command in §5; F20: where kf8 gets stuck; kf8 + short_nearest kept). **G0 fails the decisions, and the frame-averaged metrics hid it (F14). The
+  biggest decision, the next box by mass, is barely encoded in the frozen latent (F15).**
+  - Decision accuracy (does the predicted latent pick the right (type, box) label of its episode?) on val: 92% of
+    all frames, but 81.5% at the first block after a label switch, and 69–73% when the next box is chosen among
+    two boxes of the same height. Train reaches 99.9% while val stays flat from step 3000: memorization.
+  - The latent barely carries what that choice needs (F15, probes on z). Box colour: linear 59%, MLP 83%. Edge:
+    MLP 55% (chance 36%). Mass order within a height pair: 60–68% (chance 51%). Pixels show colour; the frozen
+    192-d world-model latent mostly does not. So from z, the mass-ordered choice is close to label noise.
+    (F14's first reading, "a learning failure", was wrong; the user's challenge.)
+  - The err1 median and reached_frac track the ~90% easy frames ("keep heading where the hand already heads") and
+    kept improving while the decisions did not.
   - Closed loop on the 100 tuning episodes: 1.83 max / 1.44 final / 0%, against R2d's 3.62 / 3.35 / 56%.
-  - G0-c1 (context 1) is training (the user's run).
+  - G0-c1 (context 1) done: val decision accuracy 90.5%, switch 80.3% (G0: 92.1%, 81.5%).
+- 2026-12-07 21:30 EST: G0 (F12, F13) does not generalize beyond lookup; the final model memorizes the tail.
 - Earlier (16:40 EST): two lines start in parallel (§5 "Two parallel lines", decided by the user
   2026-12-07 ≈ 16:00 EST): **G** = the subgoal generator G0 (g1 only, R2d config, MLP + L2) trained on
   rule-driven rollouts of train scenes, scored against the rule oracle R2d (3.62 max / 3.35 final on the tuning
@@ -221,6 +227,28 @@ All ties. Rule events, totals over the 100 episodes:
 
 E0t vs R2-ref (every-80): max −1.17 [−1.45, −0.89], final −0.94, success −33 pp. C0a confirms R2d on 30× the
 episodes (3.58 vs 3.62).
+
+**Rule variants without privileged choices** (2026-12-10, the user's runs; R2d config otherwise: p-goal, 16 candidates,
+`min` scoring, policy goal g1, the 100 tuning episodes; only `--rule-bands` differs; F19):
+
+| # | run | rule bands | keyframes per box | next box | max | final | success | Δ max vs R2d [95% CI] | Δ final vs R2d |
+|---|---|---|---|---|---|---|---|---|---|
+| R2d | `rule2-tune-100-min` | (defaults) | kf8: 8 | height, then −mass | 3.62 | 3.35 | 56% | ref | ref |
+| O1 | `rule3-tune-100-nearest` | `order: nearest` | kf8: 8 | nearest, tie → −y | 2.40 | 2.09 | 16% | −1.22 [−1.46, −0.98] | worse |
+| O2 | `rule3-tune-100-shortnear` | `order: short_nearest` | kf8: 8 | short first, then nearest | 3.66 | 3.41 | 58% | +0.04 [−0.11, +0.19] | +0.06 [−0.19, +0.31] |
+| O3 | `rule3-tune-100-pp4` | `design: pp4, order: nearest` | 4 | nearest | 2.55 | 2.26 | 18% | −1.07 [−1.30, −0.84] | −1.09 |
+| O4 | `rule3-tune-100-pp2` | `design: pp2, order: nearest` | 2 | nearest | 2.28 | 1.70 | 7% | −1.34 [−1.55, −1.13] | −1.65 |
+
+| O5 | `rule3-tune-100-pp4-short` | `design: pp4, order: short_nearest` | 4 | short first, then nearest | 3.62 | 3.39 | 60% | vs O2 −0.04 [−0.22, +0.14] | vs O2 −0.02 [−0.29, +0.25] |
+| O6 | `rule3-tune-100-pp2-short` | `design: pp2, order: short_nearest` | 2 | short first, then nearest | 2.89 | 2.22 | 21% | vs O2 −0.77 [−0.98, −0.56] | vs O2 −1.19 [−1.52, −0.86] |
+
+O5 ties O2 on the task metric, but tall-box grasp failures per attempt double (0.16 vs 0.07; drops per lift 0.28 vs
+0.23). O6 is clearly worse: grasp failures 0.29 / 0.41 (short / tall), 2.09 rule stalls per episode, 126
+stretches stuck at the grasp keyframe. **The user's decision (2026-12-10): keep kf8, with order `short_nearest`
+(O2).**
+
+O3 and O4 change both the keyframes and the order. Against O1 (same order): O3 max +0.15 [−0.05, +0.35], final +0.17
+[−0.10, +0.44]; O4 max −0.12 [−0.34, +0.10], final −0.39 [−0.69, −0.09].
 
 **Goal policies with every-80 subgoals, 900 episodes, events per episode:**
 
@@ -527,11 +555,12 @@ expert can move 2× faster in free space without losing precision** (2026-12-07 
 - **In `--kind subgoal` videos the SUBGOAL image is the rule's g1 ("rule label (not driving)").** The net's own
   subgoal is a latent and is not shown. When the hand ignores the image, the net usually asks for something else
   (d1 > 0.25 in 61% of blocks; the panel prints d1).
-- **How to judge a generator** (ordered by cost):
-  1. Offline val error on unseen scenes (`train_subgoal`). Necessary, not sufficient.
-  2. Online agreement with the rule in the net's own states (`--rule-labels`): the share of blocks with d1 < 0.25,
-     by rule type and before / after the first failure. This is the main generator metric; the gap to 1 is the
-     cost of the distribution shift.
+- **How to judge a generator** (ordered by cost; item 1 corrected 2026-12-10, F14):
+  1. Offline decision accuracy on val scenes at switch frames (F14), against train (memorization) and the 1-NN
+     baseline. The err1 median and the d1 < 0.25 share are not used: they follow the easy frames.
+  2. Online agreement with the rule in the net's own states (`--rule-labels`), by rule type and before / after
+     the first failure. (Withdrawn 2026-12-10: "the gap to 1 is the cost of the distribution shift". G0 is
+     already wrong offline at the decisions, F14.)
   3. Mechanism counts from the block logs: lifts of a non-target box; stretches of ≥ 20 blocks with one rule
      label.
   4. Task metric, paired with the rule oracle on the same episodes.
@@ -581,11 +610,393 @@ variance, 39.7).
   was removed on 2026-12-07). At best, regularization or more data closes the gap to the floor, 0.077 → ≈ 0.04.
   The rest is the label definition: switch moments and the next-box choice that the latents do not determine. A
   plain L2 regressor averages those on unseen frames and memorizes them on seen ones.
-- **Better offline metrics** (replacing the median and the 0.25 share), all on val:
-  - mean error (= the loss) against the label-noise floor and against the 20-NN reference;
-  - the tail share;
-  - output jitter on constant-label pairs against the label change;
-  - the error at each switch type.
+  - **2026-12-10 (F15).** For the next box this reading holds: colour and edge are only weakly encoded in z, so
+    the mass-ordered choice is close to noise from the latent's point of view. (A correction posted earlier that
+    day claimed the opposite; it was withdrawn.)
+- **Better offline metrics:** superseded by F14 (decision accuracy at switch frames).
+
+**F14. G0 does not learn the decisions; the frame-averaged metrics hid it** (2026-12-10 ≈ 15:30 EST, Claude,
+after the user's objection that the evaluation is misleading. Inference only, on CPU (the NVIDIA driver was not
+loaded), on `dataset/subgoal/c0` val: 302 scenes, 99,006 frames. Checkpoints `g0/best.pt`, `g0/final.pt` and
+`g0-c1/best.pt`. One-off scripts, not kept.)
+- **Metric: decision accuracy.** Each prediction "picks" the nearest rule label g1 in its own episode. It is
+  correct if that label has the frame's own (type1, box1). "Switch" = the first block after a (type1, box1)
+  change: the decision moment, before the trajectory shows the answer. 10% of frames are switch frames.
+
+  | predictor | val, all frames | val, switch | train, all frames | train, switch |
+  |---|---|---|---|---|
+  | hold (ĝ = current latent) | 37.4% | 3.8% | | |
+  | 1-NN train label (20k val frames) | 85.2% | 75.1% | | |
+  | G0 best (step 3000) | 92.1% | 81.5% | 95.1% | 84.0% |
+  | G0 final (step 20000) | 92.2% | 82.9% | 99.9% | 99.7% |
+  | G0-c1 best (step 4000) | 90.5% | 80.3% | 94.6% | 85.0% |
+
+  - From step 3000 to 20000, val decision accuracy stays flat while train goes to 99.9%. The net memorizes the
+    decisions; it does not learn them. Over the same span, the val err1 median fell 0.0083 → 0.0038, on the easy
+    frames only.
+  - Wrong frames are 7.9% of val frames but carry 63% (best) / 77% (final) of the val loss. 52% of them lie
+    between two labels (L2 averaging); 21% are clean picks of another label.
+  - Main confusions (val, best): pre_descend → another box's pre_descend 2,282 frames; pre_lift ↔ pre_transport
+    1,455; pre_close ↔ pre_descend 713.
+- **Next box** (pre_descend before any failure, the first 3 blocks of the segment, G0 best):
+
+  | situation | frames | accuracy |
+  |---|---|---|
+  | the same-height rival is already placed (choice forced by height) | 1,918 | 91.0% |
+  | two same-height boxes left, chosen by mass: different colour, same edge | 218 | 73.4% |
+  | same, different colour, different edge | 783 | 68.3% |
+  | same, same colour, different edge (5–10 mm) | 149 | 65.1% |
+  | same, same colour, same edge (tie → slot index) | 33 | 90.9% |
+
+  - Accuracy does not rise with the mass gap: rival / chosen mass < 0.75 gives 72.9%, 0.75–0.9 gives 57.3%,
+    and ≥ 0.9 gives 70.8%.
+  - (Withdrawn the same day, F15: "same size + different colour is plainly visible, so 73% is a learning
+    failure". It is visible in the pixels, but the latent encodes colour only weakly.)
+  - Per decision: of 1,401 pre_descend segment starts in val, the first 3 blocks are mostly right in 82.0%.
+    There are ≈ 4.6 such decisions per episode.
+- **Reading, against the user's three hypotheses (2026-12-10).**
+  - Capacity: not the limit. `final.pt` fits train to 99.9% decision accuracy (loss 0.004 gap2).
+  - Input history: context 3 (z_t, z_t−1, z_t−2) is already the default. Going 1 → 3 adds 1.6 pp, mostly on
+    lift / transport timing. The next-box decision needs no history: all boxes are in the current frame.
+  - Data: the limit is the number of decisions, not the frame count (888k). About 90% of frames say "keep going
+    to the target the hand already heads for", which the oracle trajectory itself shows. The decisions are
+    ≈ 4.6 next-box choices per episode, and only ≈ 5.4k mass-ordered choices in 2,698 train scenes. The L2 loss
+    weights them by their ~10% share of frames.
+  - The offline model is not good; the closed loop exposes these errors, it does not cause them. This supersedes
+    F12's offline reading ("92% within reach"). For the next box, F13's noise reading stands (F15).
+- **Training log (proposal, not implemented).** One line per eval: train / val loss in gap2 units; decision
+  accuracy on all frames and at switches, train and val; next-box accuracy. Print the hold and 1-NN baselines once
+  at the start. The per-type, per-switch-distance and novelty tables go to TensorBoard and metrics.json only.
+
+**F15. The frozen latent barely encodes box colour and size, so the mass-ordered next box is near-unobservable
+from z** (2026-12-10 ≈ 15:45 EST, Claude, after the user asked whether the latent encodes colour at all. GPU
+again after the driver fix. `dataset/subgoal/c0`: 2,698 train / 302 val episodes. One-off probe script, not kept.)
+- **Encoder.** smwm-c3: a ViT (patch 8) on the 128×256 RGB frame, CLS token → 192-d. It was trained with a
+  next-embedding prediction loss, so nothing forces it to keep appearance it does not need for dynamics.
+- **Probes** on z-scored latents: softmax regression (linear), or an MLP with 2 × 512 hidden units, with
+  cross-entropy. For A and B the inputs are the first 10 frames of each train episode (all boxes on the table,
+  hand at home) and z_0 of each val episode. Box i always starts in slot i.
+
+  | probe target (val) | chance (majority) | linear | MLP |
+  |---|---|---|---|
+  | A. per slot: tall vs short (85 vs 55 mm) | 53% | 81.2% | 95.5% |
+  | A. per slot: material = colour (3 classes) | 37% | 59.3% | 83.4% (train 77.8%) |
+  | A. per slot: edge 50 / 55 / 60 mm | 36% | 42.5% | 55.4% |
+  | B. mass order inside the short pair | 51% | 59.6% (train 80.1%) | 65.2% (train 89.5%) |
+  | B. mass order inside the tall pair | 52% | 63.6% | 67.5% |
+  | C. next box at pre_descend decisions (first 3 blocks), 4-way, from z_t | | 52.2% | 74.9% |
+
+  C by group (MLP): forced by height 82.7% (1,918), mass choice with different colours 63.8% (1,001), mass
+  choice with the same colour 53.8% (182). G0 on the same groups: 91.0%, ≈ 69%, ≈ 65%. G0 sees 3 latents, so
+  the hand's first motion toward the box helps it.
+- **Reading.**
+  - The decision the rule makes from mass (density by colour × edge²) is close to a coin flip given z. More
+    data, more history or a larger net cannot recover information that the input does not carry. It only
+    memorizes (train 99.9%). This is the main cause of G0's next-box errors.
+  - A cross-entropy classifier on the same z (C) does no better than G0. A classification head stops the
+    averaging between two boxes, but it cannot add the missing information.
+  - Remedies, in order of cost:
+    1. Make the rule's choice depend only on what z carries: height first (95% decodable), then a visible
+       tie-break (for example the slot closest to the tower, or a fixed slot order) instead of mass. Check with
+       the rule oracle on the tuning set that the task metric does not drop.
+    2. Where several subgoals are equally valid, let the generator commit to one: a categorical head over
+       (type, box) plus the latent of the chosen class, not a single L2 mean.
+    3. Keep mass order only with an input that carries colour and size: an image encoder trained for the
+       generator. The 5 mm edge steps are 1–2 px at 128 px.
+  - The phase switches (pre_lift ↔ pre_transport, pre_close ↔ pre_descend) use privileged contact and finger
+    thresholds. They are the second error source: probably a 1–2-block timing ambiguity. Not probed yet.
+
+**F16. What the policy lacks without a subgoal: the teacher's decisions that z does not show** (2026-12-10 ≈ 16:00
+EST, Claude's reading of the code and F1 / F10 / F15, after the user's question. No new runs.)
+- **Teacher vs student inputs.** The privileged MLP teacher, which generated the course BC data, sees per box:
+  size, mass and friction (`task.static_features`), contact counts, the hand's normal force, velocities, plus
+  the time fraction (`task.features`). p-goal sees only z_t (context 1) and replans every block (execute 1).
+- **So the BC data has the generator's problem too.** Wherever the teacher's action depends on something z does
+  not carry, the same z comes with different actions:
+  - the next box: mass order, near chance from z (F15);
+  - grip and lift timing: contact force and squeeze (F10).
+- **The every-80 subgoals fill that gap.** They are frames of a privileged scripted rollout of the same scene,
+  so they carry those decisions into the policy. Hence F1's +1.1 boxes: grasp failures per attempt halve, and
+  the placement steps match the scripted run.
+- **Consequence for a z-only generator.** It cannot supply information that z lacks. It can still give the
+  policy:
+  1. a consistent choice where the teacher's choice looks random from z (a deterministic function of z);
+  2. commitment: the decision held fixed across per-block replans;
+  3. decisions in states the BC data rarely covers (re-grasp after a drop, rebuild after a collapse).
+
+  It cannot give invisible physical quantities (squeeze, mass).
+- **Consequence for the rules.** Each decision should be a function of what z carries plus the rule's own memory:
+  - box order by height (95% decodable), then a spatial tie-break instead of mass;
+  - phase switches on visible geometry, or left to the policy, instead of contact or finger-settle thresholds.
+  - Order of checks:
+    1. offline learnability of the new labels: compute them from the stored `qpos`, then probe them from z as
+       in F15;
+    2. the rule oracle on the tuning set, to see that placement does not drop;
+    3. only then collect data and train.
+- **Not verified:** whether the policy without a goal dithers between boxes (the commitment part). The block
+  logs of a null-goal run would show it.
+
+**F17. The user's simplified keyframe design, checked against what z carries** (2026-12-10 ≈ 16:40 EST, Claude.
+GPU probes on `dataset/subgoal/c0` (train-scene frames → val-scene frames). The targets come from the stored
+`qpos`: wrist 0:3, fingers 3:25, box b at 25 + 7b. One-off scripts, not kept.)
+- **Proposal (the user).** The subgoal decides only two things:
+  - hand empty: grasp the table box nearest the hand (keyframe: hand on the box, fingers just closed);
+  - box in hand: place it on the tower (keyframe: box resting on the tower, fingers just opened).
+
+  Predicted every block, so drops and misplacements are handled from the live state. No height / mass order.
+  G0 never predicted mid_transport / mid_return: they are in `labels.TYPES` but not in `rules.KEPT`, and c0 has
+  none. pre_return raises the hand at its current xy and does not depend on the next box.
+- **What z carries** (MLP probe, 2 × 512):
+
+  | quantity | val error / accuracy |
+  |---|---|
+  | wrist xyz | median 0.1–0.2 cm, p90 ≤ 0.5 cm |
+  | lift of the active box above its rest height | median 0.2 cm; "lifted > 3 cm" 98.5% around lift-off |
+  | finger closure (mean flex qpos) | R² 0.985, median error 0.008 rad of a 0.42 rad range |
+  | tower top height | median 0.4 cm, p90 1.4 cm |
+  | number of boxes on the table | 98.3% |
+  | slot k still holds its box (per slot) | 91–95% |
+  | position of the table box nearest the hand | hand < 5 cm away: 0.9 cm; 10–20 cm: 5.5 cm; > 30 cm: 8.3 cm (p90 18 cm) |
+  | mode under the current rule (grasp vs place types), within 2 blocks of a change | 76.4% (97% overall) |
+
+  - The hand, the lift, the fingers and the tower height are clearly visible. The finger state is visible too, so
+    the current rule's switch noise comes from its thresholds (finger settle velocity, contact counts, debounce),
+    not from z.
+  - Weak spot: where the *far* table boxes are. At a decision moment the hand is above the tower, 30+ cm from the
+    boxes.
+- **"Nearest box" has a tie at many decisions.** The two front slots sit at y = ±0.15 and the tower at y = 0. At
+  9,245 pre_descend decision moments with ≥ 2 table boxes, the two nearest differ by < 3 cm in 15% and by < 5 cm
+  in 28% (none in 5–10 cm). z cannot resolve a 1–5 cm difference at that range (8 cm error). Use a large-margin
+  tie-break: nearest, but when the two nearest are within ~5 cm, a fixed side (or a fixed slot priority). The
+  rule then depends on slot occupancy, the hand position and its own memory.
+- **Switching: no fixed points.** A keyframe that, once reached, does not flip the mode condition stalls the
+  policy: the target equals the current state. That is how F12's post-placement stall arose: the rule waited for
+  "box counted on the tower". Proposed keyframes, each reached state flipping a visible condition:
+  - grasp: hand closed on the box, box lifted ~3 cm (lift-off also proves the grasp: a failed grasp leaves the
+    box on the table and the mode stays "grasp");
+  - place: box on the tower, hand open and raised a few cm (the raise keeps the next approach from dragging or
+    sweeping the tower, which is what pre_retreat / pre_return do now).
+
+  Mode = "is a box lifted in the hand", recomputed every block, with label margins (enter "place" at > 3 cm,
+  leave below ~1 cm) and optionally a 2-block debounce at deployment.
+- **Distance.** Without waypoints, a grasp phase lasts 37 blocks (median; p90 53) and a place phase 41 (p90 47);
+  95–97% exceed 24. p-goal was trained with hindsight goals 1–24 blocks ahead (`--goal-offset 1 24`), and the
+  planner scores a 16-block rollout. Add one waypoint per phase that needs no extra decision: "hand above the
+  chosen box at clearance" and "box above the tower at clearance". That gives four subgoals per box, ~15–22
+  blocks each. A waypoint belongs to its own phase and is issued only after the previous phase ends, so it never
+  depends on a later choice.
+- **Order of checks:**
+  1. Rule oracle on the tuning set: 2-subgoal vs 4-subgoal design, nearest + tie-break vs short-first, against
+     R2d (3.62 / 3.35) and R2-ref (3.00).
+  2. Offline learnability of the new labels: mode, chosen box, waypoint vs keyframe, computed from `qpos` and
+     probed from z.
+  3. Collection and training.
+
+**F18. The planner's L2 barely sees the box; next-box rules from z top out near 90% at the decision**
+(2026-12-10 ≈ 17:10 EST, Claude, after the user's two questions on F17. GPU. One-off scripts, not kept.)
+- **Shortcut test.** Real c0 val frames re-rendered from the stored qpos (re-render vs stored latent:
+  0.0000 gap2), edited, encoded. Distances in gap2 units, the planner's unit (`ExternalSubgoalAgent._score`:
+  raw L2 / gap2, minimum over the 16 predicted steps). Medians over 61 place and 64 grasp keyframes:
+
+  | keyframe vs | gap2 |
+  |---|---|
+  | place (box on the tower, hand open, raised 4 cm) vs box fallen beside the tower | 0.057 |
+  | ... vs box back in its slot | 0.060 |
+  | ... vs box on the tower shifted 1 / 2 / 3 cm | 0.0006 / 0.0022 / 0.0070 |
+  | ... vs box tilted 15° + 1.5 cm | 0.0024 |
+  | ... vs hand not raised (released, still at the box) | 0.10 |
+  | ... vs hand closed instead of open | 0.84 |
+  | ... vs real frame 1 / 2 / 4 blocks before the release | 0.22 / 0.45 / 1.00 |
+  | grasp (box lifted ~3.5 cm, hand closed) vs closed hand lifted, box left on the table | 0.0034 |
+  | ... vs box lifted 1 cm | 0.0017 |
+  | ... vs open hand (box lifted or not) | 0.70 |
+  | ... vs real frame 1 / 2 / 4 blocks before | 0.076 / 0.13 / 0.13 |
+
+  - The score is the hand: fingers 0.7–0.84, a 4 cm wrist height 0.10. The box adds 0.002–0.06.
+  - A grasp keyframe is matched equally by a closed hand lifted without the box. A place keyframe is matched
+    better by "released early, box fell, hand raised" (0.057) than by "box placed, hand not yet raised"
+    (0.10). The user's two concerns hold.
+  - The MLP probes (F17) read the box lift to 2 mm from z, so the information is in z. The L2 score weights
+    it at almost nothing.
+- **Consequences.**
+  - The box's success has to be judged by the decision (rule / generator, reading z nonlinearly), not by the
+    planner's score.
+  - Every switch should change the hand pose or the fingers, the part the score sees. The finger order should
+    be explicit: open at the grasp pose, then closed at the grasp pose, then lifted; on the tower closed, then
+    open and raised. Without a "closed, box resting on the tower" subgoal, releasing early costs the score
+    nothing.
+  - That is close to kf8's 8 types. The gain over kf8 is in the box choice and in visible, margin-based switch
+    conditions, not in fewer keyframes. pp4 / pp2 test this empirically (commands in §5).
+- **Next-box rules from z** (MLP on z_t, hand-empty train frames → val; 5 classes: the chosen box's starting
+  slot, or "off its slot"):
+
+  | rule | val decision moments (first 3 blocks of pre_descend) | all hand-empty frames |
+  |---|---|---|
+  | A nearest | 86.7% | 92.3% |
+  | B boxes off their slot first, then fixed slot order | 90.1% | 90.2% |
+  | C nearest, ties (< 5 cm) to smaller y | 89.6% | 92.8% |
+  | D short first, then nearest | 81.7% | 89.6% |
+
+  - C by hand-to-target distance: < 5 cm 98.6%, 5–15 cm 90.2%, > 35 cm 85.9% (A is the same within 1 pp).
+  - At decision moments (hand above the tower) the two nearest boxes tie within 5 cm in 23%.
+  - No rule built from the boxes' positions gets past ~90% at the decision moment. From 30+ cm away, z only
+    roughly knows which slots still hold a box (91–95% per slot, F17). That limit belongs to the latent, not
+    to the rule.
+  - C is chosen. Its errors are cheap: the label is "nearest to the hand", so a box the hand already heads for
+    becomes the label as it approaches (98.6% within 5 cm), and an empty slot shows itself up close. B stays at
+    90% up close and argues with the hand's own heading. D costs 8 pp.
+- **Implemented** (`subgoal/rules.py`, `Bands.order`, `order_tie`, `design`, `lift_kf`, `raise_kf`; defaults =
+  rules v2 / R2d). Unit tests: `tests.test_rules` 21 (6 new) and `tests.test_subgoal_net`, all pass.
+  - Smoke test by Claude: `--kind rule` on 2 tuning scenes for `nearest`, `pp4`, `pp2`. All run;
+    `rule_bands` is recorded in `report.json`. Too small for any reading.
+
+**F19. The oracle needs the policy's own visible order (short boxes first); mass does not matter; the coarse
+keyframes add the predicted shortcuts** (2026-12-10 ≈ 18:30 EST; O1–O4 in §3, the user's runs; analysis by Claude
+from `report.json` and the block logs; one-off scripts, not kept.)
+- **Order is the dominant factor.**
+  - O2 (short first, then nearest) ties R2d: +0.04 max, +0.06 final. Dropping mass costs nothing.
+  - O1 (nearest) loses 1.22: the first placed box is tall in 44% of episodes (R2d and O2: 0%).
+  - On the 11 scenes where O1 happens to place the same first two boxes as R2d, it matches it (3.73 vs 3.55).
+    On the other 89 it falls to 2.24. The 'nearest' code is not broken; the order is the cause.
+- **How O1 fails: the policy stalls.**
+  - Stretches of ≥ 40 blocks with one rule target:
+
+    | run | stretches | blocks | main ones (blocks) |
+    |---|---|---|---|
+    | R2d | 11 | 653 | |
+    | O1 | 103 | 7,627 | pre_retreat "placing" 2,330, pre_descend 2,250, pre_lift "at grasp pose" 1,935, pre_lift "closing" 810 |
+    | O2 | 9 | 542 | |
+
+    The hand reaches the grasp pose but does not close, or sits on the tower but does not open.
+  - Grasp failures per attempt (short / tall): R2d 0.04 / 0.07, O1 0.13 / 0.15, O2 0.05 / 0.07.
+  - Even O1's failure-free episodes place only 2.91 (R2d 3.96). Median step of the 2nd placement: 957 vs 651.
+  - Target-box switches while approaching: 0.13 per episode. The 'nearest' label does not dither.
+  - Collapses barely change (0.21–0.26 vs 0.18 per episode). A tall base is not mainly a physics problem: max
+    2.09 with a tall base, 2.63 with a short base, both far below R2d.
+- **Reading (consistent with F15 / F16).**
+  - p-goal learned the teacher's order as the student sees it: short boxes first, since height is visible;
+    within a height pair the order looks random, since mass is not visible.
+  - A goal that keeps that visible part (O2) stays in the policy's training distribution. One that grasps a
+    tall box while a short one waits (O1), or sets a short box on a tall base, does not, and the policy
+    hesitates.
+  - So the rule may drop only what the policy cannot see. The order is not free.
+- **Keyframe design (O3 / O4 vs O1, same order).**
+  - Task metric: pp4 ties O1; pp2 is worse on final (−0.39 [−0.69, −0.09]). O1's 2.4 is a floor that hides much
+    of the effect.
+  - Mechanism counts, O1 → pp4 → pp2:
+    - grasp failures per attempt (short): 0.13 → 0.27 → 0.45;
+    - drops per lift (short): 0.11 → 0.39 → 0.50;
+    - rule stall stretches: 103 → 121 → 274.
+  - pp2's stalls sit at the grasp keyframe: 178 stretches, 14,196 blocks, about 40% of all its blocks. That is
+    F18's shortcut: a closed hand raised without the box scores like the grasp keyframe.
+  - pp4's extra short-box drops fit a grasp closed while lifting (no closed-at-the-box step) and early
+    releases.
+  - Confound: O3 / O4 changed the order together with the design (Claude's run design, assuming any order works
+    for the oracle). The clean test is pp4 / pp2 with `short_nearest`, against O2 (O5 / O6, §5).
+- **For the generator line.** Under the policy's order the label is "short first, then nearest". In F18 that rule
+  (D) was 81.7% decodable from z at the decision moments (nearest alone 89.6%), and its errors do not correct
+  themselves as the hand approaches the way the nearest rule's do. That is the next learnability question.
+
+**F20. Where kf8 gets stuck: rule fixed points (rare in the oracle) and the network's wrong targets (most of G0's
+time); short-first box choice from z** (2026-12-10 ≈ 19:30 EST, Claude, after the user asked how kf8's switching
+and stalls get solved. Block logs of E0t (G0 closed loop) and O2 (oracle), plus GPU probes on c0. One-off scripts,
+not kept.)
+- **Stretches of ≥ 20 blocks with one rule label.** Idle = the hand moves < 3 mm per block (median). "Net off" =
+  the driving subgoal is ≥ 0.25 gap2 from the rule's g1.
+
+  | run | blocks in such stretches | main parts (blocks) |
+  |---|---|---|
+  | G0 closed loop (E0t, 35,900 blocks) | 24,314 (68%) | approach with net off 17,547 (14,277 moving, 3,270 idle); pre_retreat "placing" idle 1,275 (865 net agrees, 410 off); pre_transport net off 1,505 |
+  | oracle O2 (32,888 blocks) | 6,407 (19%) | mostly normal long phases (pre_lower 3,607 and approach 2,001, hand moving); idle: pre_lift "closing" 329, pre_retreat "placing" 136, pre_close "over_box" 105, pre_lift "at grasp pose" 56 |
+
+  - G0's dominant failure is wandering: during an approach it asks for another target (d1 ~1.2) while the hand
+    moves. That is the label (mass order) plus L2 averaging, not a deadlock.
+  - The post-placement stall the user saw is a real fixed point: 3.6% of G0's blocks, 0.4% of the oracle's.
+    Every idle stretch in the oracle is a rule fixed point: a keyframe is reached, or cannot be reached, and
+    the switch condition never fires.
+- **Why the rule has fixed points.** Three switches depend on quantities that reaching the keyframe does not
+  imply, and that the image barely shows:
+  - pre_lift → pre_transport needs `grip` (≥ 2 hand parts, thumb pressing: contacts) and finger settling (a
+    velocity). Closed fingers without a registered grip sit at the "closed hand on the box" keyframe for good
+    (108 blocks in scene 220023).
+  - pre_close → pre_lift needs the wrist within 7 mm of the grasp pose (or a contact). A hand 1 cm off waits
+    (105 blocks in scene 220055).
+  - pre_retreat → pre_return needs the fingers within 0.06 rad of the open profile. A hand pressed against a
+    leaning box cannot open that far (F12, scene 220000).
+
+  These same thresholds are why the switch labels are hard for the generator: G0 is right on 81.5% of switch
+  frames (F14), and the grasp-vs-place mode within 2 blocks of a change is decodable on 76% (F17).
+- **Short-first box choice from z** (the rule now used; val decision moments, MLP; "valid" = the predicted slot
+  holds a box of the right height class):
+
+  | input | next box exact | valid | "slot k still holds a short box" |
+  |---|---|---|---|
+  | z_t | 80.8% | 82.5% | 96.3–97.5% |
+  | z_t, z_t−1, z_t−2 | 84.6% | 85.4% | 96.7–97.8% |
+  | z_0 + z_t (first frame as layout memory) | 88.6% | 89.1% | 96.5–98.4% |
+
+  - Height itself is visible: tall vs short per slot is 95.5% from z_0 (F15) and 96–98% per slot here.
+  - The choice combines four such facts plus "nearest", which is why it lands at 81–89%. The first frame helps
+    by 8 pp; this is where history earns its place.
+- **Proposed fix (rules v3, kf8 kept; not implemented):**
+  1. Every switch fires when the current keyframe is reached, measured on visible geometry or finger closure,
+     with enter / stay margins:
+     - pre_close → pre_lift: wrist within ~1.5 cm of the grasp pose;
+     - pre_lift → pre_transport: fingers closed to the grasp posture (finger closure is R² 0.985 visible, F17),
+       no contact test;
+     - pre_release → pre_retreat: the box bottom within ~1 cm of the tower top and its xy within ~2.5 cm, no
+       support-contact test;
+     - pre_retreat → pre_return: fingers clearly opened (past the midpoint between closed and open), not fully
+       open.
+     - The other switches are already geometric.
+  2. Every keyframe gets a failure exit to a target that differs in hand pose or fingers (what the planner's
+     score sees, F18):
+     - pre_transport with the box not rising with the hand (box lift < 1 cm while the wrist is ≥ 2 cm up) →
+       pre_close (open hand at the grasp pose), i.e. retry;
+     - a box that falls after release → a table box again.
+  3. Generator: discrete decisions (keyframe type + target slot) plus the latent for that decision, instead of
+     one L2 mean. This commits instead of averaging, allows deployment hysteresis (a backward switch needs 2
+     consecutive blocks, like the rule), and gives the decision metrics directly. Input: z_0 + the last 3
+     latents.
+  4. Agent watchdog (deployment only, not in the labels): if the hand idles for 20 blocks under one decision,
+     back off to the previous keyframe.
+
+  Check order: rules v3 in the oracle on the tuning set against O2 (idle stretches must fall and placement must
+  not drop); then collect with v3; then train.
+
+**F21. Rules v3 implemented: kf8 switches on what the image shows, no fixed points** (2026-12-10 ≈ 20:15 EST,
+Claude, on the user's go-ahead; `rules.Bands.switching = 'v3'`, default `v2`, so R2d and O1–O6 are unchanged.)
+- **Calibration** (c0, 80 val episodes; finger closure 0 = the box's open profile, 1 = its calibrated
+  closed-on-box posture, least-squares over the flexion joints; p5 / median / p95):
+
+  | situation | closure |
+  |---|---|
+  | open: pre_close, pre_return | −0.07 / 0.01 / 0.14 |
+  | carrying: pre_transport, pre_lower, pre_release | 0.84–0.95 / 1.03–1.04 / 1.19–1.22 |
+  | at v2's lift switch (pre_lift → pre_transport) | 0.84 / 0.98 / 1.16 |
+  | at v2's release (pre_retreat → pre_return) | 0.06 / 0.26 / 0.38 |
+
+- **v3 changes, all in `raw_decision`:**
+  - wrist at the grasp pose within 1.2 cm (enter) / 2 cm (stay), instead of 7 / 15 mm;
+  - lift (pre_transport) once closure ≥ 0.85 (stay 0.70), at the grasp pose or for a gripped resting box. No
+    contact grip and no finger-settle test. Removes the "closed on the box, no grip registered" fixed point
+    (108 blocks in scene 220023);
+  - closed within 3 cm of the box but off the grasp pose, not holding it → pre_close ("reopen"): an open-hand
+    target, so the planner's score sees the change (F18);
+  - "closing" (pre_lift before the pose) is detected by closure > 0.3 instead of a hand contact;
+  - a box in the hand whose bottom is within 6 mm (stay 15 mm) of the tower top and within 2.5 cm in xy →
+    release (pre_retreat "set_down"). No wait for the support contact, so a crooked box is still let go;
+  - released = closure ≤ 0.5 (in placing, done and at-tower cases). Removes the "hand pressed on a leaning
+    box cannot open fully" fixed point (F12).
+  - The failed-lift exit was already there: a hand that rises without the box falls back to pre_close by
+    position.
+- **Checks by Claude:**
+  - `tests.test_rules` 27 tests (6 new for v3; each asserts v2's old outcome as well), plus
+    `tests.test_subgoal_net` and `tests.test_goal_policy`: all pass.
+  - Smoke test: `--rule-bands '{"order": "short_nearest", "switching": "v3"}'` on 4 tuning scenes runs; the new
+    branches fire ("closed" 55 blocks, "set_down" 11, closure-based "closing" 25). Too small for any reading.
+- **Not done yet:** the generator side of F20 (discrete decision + latent, hysteresis at deployment) and the
+  deployment watchdog.
 
 ## 5. Plan: closed-loop subgoal generator (approved 2026-12-05 ≈ 23:20 EST)
 
@@ -821,8 +1232,9 @@ out of time after one failure (F9).
   2.81 final, 50.5% reach 4, 46.5% success, successful episodes end at step 1502 on average.
 
 **Commands, line G.** Done: G-C0a (2026-12-07 16:45 → 20:41 EST), G-pack, G-T0, G-E0t (results in §3, F12). Their
-commands are kept below until the next round reuses them. G-C0b is on hold: more oracle-driven data addresses the
-offline val plateau, not the online gap (F12); the data-fraction ablations show how steep that curve is.
+commands are kept below until the next round reuses them. G-C0b is on hold. The data-fraction ablations show how
+steep the data curve is; read them by decision accuracy at switches, not by the loss (F14). (Withdrawn
+2026-12-10: "more data addresses the offline plateau, not the online gap". The offline plateau is the problem, F14.)
 
 Proposed next (2026-12-07 21:40 EST, Claude, after F12), in this order:
 ```bash
@@ -1102,6 +1514,123 @@ Nothing is running. Smoke tests by Claude (sizes far too small for any conclusio
   (network-driven) is set in the saved latents, and the video's SUBGOAL row shows the synthesized rule keyframe.
 - **Every-80 on train scenes.** `planning.goals --split train` + goal-fwd run on 4 train scenes (8 s for the goals).
 
+### Rule variants without privileged choices (2026-12-10 ≈ 17:20 EST; F15–F18)
+
+The user's go-ahead (2026-12-10): validate on the tuning set first. All four runs use the 100 tuning episodes (train
+scenes from 220000, sample seed 0) and the R2d config. Each takes ~8 min with the GPU to itself. Reference runs
+already exist: R2d `rule2-tune-100-min` (3.62 / 3.35 / 56%) and R2-ref `gfwd-pgoal-tune-100` (every-80: 3.00 /
+2.38 / 33%). Reboot once beforehand: since the 15:35 driver update, gnome-shell still runs the old libraries.
+
+```bash
+# O1 rules v2 (kf8), next box = nearest with ties to -y instead of (height, -mass): only the box order differs from R2d (~8 min)
+$PY -m assignment.training.planning.evaluate checkpoints/policy/p-goal/policy.pt \
+  --world-model checkpoints/stack-baseline/smwm-c3.pt --kind rule --rule-bands '{"order": "nearest"}' \
+  --split train --start-seed 220000 --scenes 100 --sample-seeds 0 --block-log --videos 6 \
+  --configs '{"candidates":16,"generate":16,"execute":1,"policy_goal":true}' \
+  --run-name rule3-tune-100-nearest 2>&1 | tee planning_eval/rule3-tune-100-nearest.out
+```
+```bash
+# O2 rules v2 (kf8), next box = short boxes first, then nearest (keeps the controller's height key, drops mass) (~8 min)
+$PY -m assignment.training.planning.evaluate checkpoints/policy/p-goal/policy.pt \
+  --world-model checkpoints/stack-baseline/smwm-c3.pt --kind rule --rule-bands '{"order": "short_nearest"}' \
+  --split train --start-seed 220000 --scenes 100 --sample-seeds 0 --block-log --videos 6 \
+  --configs '{"candidates":16,"generate":16,"execute":1,"policy_goal":true}' \
+  --run-name rule3-tune-100-shortnear 2>&1 | tee planning_eval/rule3-tune-100-shortnear.out
+```
+```bash
+# O3 pp4: approach, grasp (box lifted 3 cm), carry, place (box on the tower, hand open and raised 4 cm); next box = nearest (~8 min)
+$PY -m assignment.training.planning.evaluate checkpoints/policy/p-goal/policy.pt \
+  --world-model checkpoints/stack-baseline/smwm-c3.pt --kind rule --rule-bands '{"design": "pp4", "order": "nearest"}' \
+  --split train --start-seed 220000 --scenes 100 --sample-seeds 0 --block-log --videos 6 \
+  --configs '{"candidates":16,"generate":16,"execute":1,"policy_goal":true}' \
+  --run-name rule3-tune-100-pp4 2>&1 | tee planning_eval/rule3-tune-100-pp4.out
+```
+```bash
+# O4 pp2: grasp and place keyframes only; next box = nearest (~8 min)
+$PY -m assignment.training.planning.evaluate checkpoints/policy/p-goal/policy.pt \
+  --world-model checkpoints/stack-baseline/smwm-c3.pt --kind rule --rule-bands '{"design": "pp2", "order": "nearest"}' \
+  --split train --start-seed 220000 --scenes 100 --sample-seeds 0 --block-log --videos 6 \
+  --configs '{"candidates":16,"generate":16,"execute":1,"policy_goal":true}' \
+  --run-name rule3-tune-100-pp2 2>&1 | tee planning_eval/rule3-tune-100-pp2.out
+```
+```bash
+# O-cmp paired comparison of max placed against R2d on the same 100 episodes
+$PY -m assignment.training.planning.compare rule2-tune-100-min rule3-tune-100-nearest rule3-tune-100-shortnear rule3-tune-100-pp4 rule3-tune-100-pp2
+```
+```bash
+# O-cmp the same pairing on boxes still stacked at the end
+$PY -m assignment.training.planning.compare rule2-tune-100-min rule3-tune-100-nearest rule3-tune-100-shortnear rule3-tune-100-pp4 rule3-tune-100-pp2 --metric final_count
+```
+```bash
+# O-cmp where first failures happen and how often each run recovers
+$PY -m assignment.training.subgoal.failure_table rule2-tune-100-min rule3-tune-100-nearest rule3-tune-100-shortnear rule3-tune-100-pp4 rule3-tune-100-pp2
+```
+- What to read:
+  - O1 vs R2d: does dropping mass order cost placement ability?
+  - O2 vs O1: is the height key worth keeping?
+  - O3 / O4 vs O1: grasp failures per attempt, drops near the tower, and rule `stall` events in `report.json`.
+    These are the shortcuts F18 predicts: lifting without the box, releasing early.
+- 100 episodes are a debugging-size draw (±0.15–0.27 paired CI, §0). Treat differences below ~0.2 as unresolved.
+- **Results (2026-12-10 ≈ 18:00 EST, the user's runs): §3 table and F19.** O2 ties R2d. O1, O3 and O4 lose
+  1.1–1.3, mostly because nearest picks tall boxes first, which the policy never saw. O3 / O4 confound order and
+  design.
+
+Next (Claude's proposal after F19, 2026-12-10 ≈ 18:30 EST): the keyframe designs again, under the order the policy
+knows, against O2.
+```bash
+# O5 pp4 (approach, grasp = box lifted 3 cm, carry, place = box on the tower, hand open and raised) with short boxes first, then nearest (~8 min)
+$PY -m assignment.training.planning.evaluate checkpoints/policy/p-goal/policy.pt \
+  --world-model checkpoints/stack-baseline/smwm-c3.pt --kind rule --rule-bands '{"design": "pp4", "order": "short_nearest"}' \
+  --split train --start-seed 220000 --scenes 100 --sample-seeds 0 --block-log --videos 6 \
+  --configs '{"candidates":16,"generate":16,"execute":1,"policy_goal":true}' \
+  --run-name rule3-tune-100-pp4-short 2>&1 | tee planning_eval/rule3-tune-100-pp4-short.out
+```
+```bash
+# O6 pp2 (grasp and place only) with short boxes first, then nearest (~8 min)
+$PY -m assignment.training.planning.evaluate checkpoints/policy/p-goal/policy.pt \
+  --world-model checkpoints/stack-baseline/smwm-c3.pt --kind rule --rule-bands '{"design": "pp2", "order": "short_nearest"}' \
+  --split train --start-seed 220000 --scenes 100 --sample-seeds 0 --block-log --videos 6 \
+  --configs '{"candidates":16,"generate":16,"execute":1,"policy_goal":true}' \
+  --run-name rule3-tune-100-pp2-short 2>&1 | tee planning_eval/rule3-tune-100-pp2-short.out
+```
+```bash
+# O-cmp2 paired comparison of max placed against O2 (same order, kf8)
+$PY -m assignment.training.planning.compare rule3-tune-100-shortnear rule3-tune-100-pp4-short rule3-tune-100-pp2-short
+```
+```bash
+# O-cmp2 the same pairing on boxes still stacked at the end
+$PY -m assignment.training.planning.compare rule3-tune-100-shortnear rule3-tune-100-pp4-short rule3-tune-100-pp2-short --metric final_count
+```
+
+### Rules v3 oracle check (2026-12-10 ≈ 20:15 EST; F20, F21)
+
+Kept configuration (O2): kf8 with `order: short_nearest`. v3 changes only the switch tests. Reference: O2
+`rule3-tune-100-shortnear` (3.66 / 3.41 / 58%). What to read:
+- the task metric must not drop;
+- idle stretches (hand < 3 mm per block for ≥ 20 blocks under one rule target; O2: ~650 blocks) should fall;
+- grasp failures per attempt and drops per lift (O2: 0.05 / 0.07 and 0.09 / 0.23, short / tall).
+
+```bash
+# O7 rules v3 (kf8 switches on geometry and finger closure) with short boxes first, then nearest (~8 min)
+$PY -m assignment.training.planning.evaluate checkpoints/policy/p-goal/policy.pt \
+  --world-model checkpoints/stack-baseline/smwm-c3.pt --kind rule --rule-bands '{"order": "short_nearest", "switching": "v3"}' \
+  --split train --start-seed 220000 --scenes 100 --sample-seeds 0 --block-log --videos 6 \
+  --configs '{"candidates":16,"generate":16,"execute":1,"policy_goal":true}' \
+  --run-name rule4-tune-100-v3 2>&1 | tee planning_eval/rule4-tune-100-v3.out
+```
+```bash
+# O7-cmp paired comparison of max placed against O2 (same order, v2 switches)
+$PY -m assignment.training.planning.compare rule3-tune-100-shortnear rule4-tune-100-v3
+```
+```bash
+# O7-cmp the same pairing on boxes still stacked at the end
+$PY -m assignment.training.planning.compare rule3-tune-100-shortnear rule4-tune-100-v3 --metric final_count
+```
+```bash
+# O7-cmp where first failures happen and how often each run recovers
+$PY -m assignment.training.subgoal.failure_table rule3-tune-100-shortnear rule4-tune-100-v3
+```
+
 ## 6. Decisions log
 - **2026-12-03 → 12-04.** Keyframe generators v1 → v2 (drop the two midpoints, second head) → v2-10t; all tie e9 with
   the course policy.
@@ -1182,3 +1711,39 @@ Nothing is running. Smoke tests by Claude (sizes far too small for any conclusio
   - Analysis in F13 (inference-only checks). The memorization, the lookup-level generalization and the missing
     regularizer are confirmed. In addition, about half of the val loss is a label-noise floor from the rule
     definition (switch moments, next box).
+- **2026-12-10 ≈ 15:00 EST (user).** Review of G0.
+  - The user's position: the dataset looks very noisy (similar features → many subgoals), and G0 is basically
+    unusable. Any note saying "G0 learned well offline and fails only from closed-loop error" is wrong; the
+    evaluation metrics are misleading.
+  - The user's hypotheses: (1) too little data; (2) too few input features (no z_t−1, z_t−2, … or full history);
+    (3) too simple an architecture.
+  - Asked for: the simplest direct cause, a more direct metric, and a readable training log.
+  - Analysis in F14. G0 fails the decisions offline: 81.5% at switches, 69–73% on the mass-ordered next box,
+    (the same day F15 showed the latent barely encodes colour; "even when the boxes differ plainly in colour"
+    was withdrawn). Capacity is not the limit (train 99.9%). History is already 3
+    latents and the main error needs none. The limit is the few decision examples among many easy frames.
+    F12's and F13's offline readings are corrected in place.
+- **2026-12-10 ≈ 15:40 EST (user).**
+  - Challenged "colour is plainly visible": does the latent encode colour at all? Asked for the main cause, the
+    fix, and how subgoal prediction is usually formulated.
+  - Asked to fix the GPU first. Cause: the 09:41 boot ran kernel 7.0.0-48 without its nvidia module package (kept
+    back again). unattended-upgrades installed it at 15:35, together with driver 595.112.07, and CUDA works since
+    15:37. gnome-shell still holds the old 595.99.02 libraries: reboot once for the display.
+  - F15: the user was right; the mass-ordered next box is barely decodable from z.
+- **2026-12-10 ≈ 16:20 EST (user).** Proposal: simplify the keyframes to two decisions per box: grasp the table box
+  nearest the hand (hand on it, fingers just closed), or place the held box on the tower (box resting on it,
+  fingers just opened). Drop the controller's height / mass order. Keep per-block prediction for failures. The
+  open question is the switch between the grasp and place subgoals (the post-placement stall in the videos).
+  Analysis in F17.
+- **2026-12-10 ≈ 16:50 EST (user).** Agreed with F17's keyframe placement and mode margins.
+  - Asked how far apart, in the latent, "box on the tower, hand open and raised" is from "released early at
+    that height", and "lifted in the hand" from "the gesture without the box". Would the planner's score open a
+    shortcut?
+  - Asked how to break the next-box tie without invisible information.
+  - Asked for validation commands after those two. Answers in F18. Commands O1–O4 in §5.
+- **2026-12-10 ≈ 18:00 EST (user).** O1–O4 done; only O2 reaches R2d's level. Asked what exactly each
+  configuration is and how they differ. Analysis in F19 (results in §3).
+- **2026-12-10 ≈ 19:00 EST (user).** O5 / O6 done; kf8 is the most precise, so kf8 stays, with order
+  `short_nearest`. The new labels depend only on what the latent sees (how well height is seen was still open:
+  F20). Asked how kf8's subgoal switching and stalls get solved. Analysis and proposal in F20.
+- **2026-12-10 ≈ 19:45 EST (user).** Implement rules v3 (F20 items 1–2). Done (F21); O7 command in §5.

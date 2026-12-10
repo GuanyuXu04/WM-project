@@ -8,7 +8,8 @@ import unittest
 import numpy as np
 
 from assignment.training.subgoal.rules import (KEPT, POST_FAILURE, RECOVERY, Bands, Memory, Scene, _quat_mat,
-                                               classify, compose, flat_quat, rest_quat, subgoal_specs, up_axis)
+                                               classify, closure, compose, flat_quat, predicates, rest_quat,
+                                               subgoal_specs, up_axis)
 
 N = 4
 SEED = 200016
@@ -321,6 +322,196 @@ class Classify(unittest.TestCase):
         self.assertEqual(len(KEPT), 8)
         self.assertTrue(set(KEPT) <= set(TYPES))
         self.assertNotIn('mid_transport', KEPT)
+
+
+class Variants(unittest.TestCase):
+    """Bands.order (next box without mass) and Bands.design 'pp4' / 'pp2' (pick-and-place keyframes)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.env, cls.scene = env_and_scene()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.close()
+
+    def with_bands(self, **kw):
+        return replace(self.scene, bands=Bands(**kw))
+
+    def decide(self, scene, world, wrist=HIGH, fingers=None, memory=None):
+        memory = memory if memory is not None else Memory()
+        d, state = classify(world.rows(), qpos_with(scene, wrist, fingers), scene, memory)
+        return d, memory, state
+
+    def wrist_over(self, scene, xy, b, z=.40):
+        """Wrist with box b's grasp point at xy (and wrist height z)."""
+        return np.r_[np.asarray(xy, float)-scene.offset(b)[:2], z]
+
+    def test_defaults_are_rules_v2_and_bad_values_fail(self):
+        self.assertEqual((Bands().order, Bands().design), ('controller', 'kf8'))
+        with self.assertRaises(ValueError):
+            Bands(order='mass')
+        with self.assertRaises(ValueError):
+            Bands.from_dict({'design': 'pp3'})
+
+    def test_nearest_order_and_tie_to_smaller_y(self):
+        s = self.with_bands(order='nearest')
+        w = World(s)
+        d, _, _ = self.decide(s, w, self.wrist_over(s, w.pos[3, :2], 3))
+        self.assertEqual((d.type1, d.box1), ('pre_descend', 3))
+        d, _, _ = self.decide(s, w, self.wrist_over(s, (.16, 0.), 0))       # at the tower: boxes 0 and 1 tie
+        self.assertEqual(d.box1, 0)
+        d, _, _ = self.decide(s, w, self.wrist_over(s, (.16, .10), 0))      # 8 cm nearer to box 1: no tie
+        self.assertEqual(d.box1, 1)
+
+    def test_short_nearest_prefers_short_boxes(self):
+        s = self.with_bands(order='short_nearest')
+        w = World(s)
+        short = [i for i in range(N) if w.size[i, 2] < .07]
+        tall = [i for i in range(N) if i not in short]
+        d, _, _ = self.decide(s, w, self.wrist_over(s, w.pos[tall[0], :2], tall[0]))
+        self.assertIn(d.box1, short)
+
+    def test_pp4_cycle_switches_where_keyframes_are_reached(self):
+        s = self.with_bands(order='nearest', design='pp4')
+        w, b, memory = World(s), 0, Memory()
+        p = w.pos[b].copy()
+        clearance = s.clearance(b, 0.)
+        d, memory, _ = self.decide(s, w, self.wrist_over(s, p[:2], b), memory=memory)
+        self.assertEqual((d.type1, d.box1, d.rule), ('pre_descend', b, 'approach'))
+        self.assertEqual(d.type2, 'pre_transport')
+        at_clear = self.wrist_over(s, p[:2], b, clearance-s.offset(b)[2])
+        d, memory, _ = self.decide(s, w, at_clear, memory=memory)
+        self.assertEqual((d.type1, d.box1), ('pre_transport', b))
+        w.grip(b, lifted_to=p[2]+.01)                                         # gripped, 1 cm up: keep lifting
+        d, memory, _ = self.decide(s, w, at_clear, memory=memory)
+        self.assertEqual((d.type1, d.box1), ('pre_transport', b))
+        w.pos[b, 2] = p[2]+s.bands.lift_kf                                    # grasp keyframe reached: carry
+        d, memory, _ = self.decide(s, w, at_clear, memory=memory)
+        self.assertEqual((d.type1, d.box1, d.type2), ('pre_lower', b, 'pre_return'))
+        w.pos[b, :2] = s.goal                                                 # over the zone: place keyframe
+        d, memory, _ = self.decide(s, w, at_clear, memory=memory)
+        self.assertEqual((d.type1, d.box1), ('pre_return', b))
+        w.pos[b, 2] = p[2]                                                    # set down, still gripped
+        w.free[b] = False
+        d, memory, _ = self.decide(s, w, at_clear, memory=memory)
+        self.assertEqual((d.type1, d.box1, d.rule), ('pre_return', b, 'placing'))
+        w.release(b)                                                          # let go, hand still low
+        release = w.pos[b]-s.box_offset(b, 'pre_retreat')
+        d, memory, _ = self.decide(s, w, release, memory=memory)
+        self.assertEqual((d.type1, d.box1, d.rule), ('pre_return', b, 'raise'))
+        raised = release+np.r_[0., 0., s.bands.raise_kf]                     # place keyframe reached
+        d, memory, _ = self.decide(s, w, raised, memory=memory)
+        self.assertEqual(d.type1, 'pre_descend')
+        self.assertNotEqual(d.box1, b)
+
+    def test_pp2_has_only_grasp_and_place(self):
+        s = self.with_bands(order='nearest', design='pp2')
+        w, b = World(s), 2
+        d, memory, _ = self.decide(s, w, self.wrist_over(s, w.pos[b, :2], b))
+        self.assertEqual((d.type1, d.box1, d.type2), ('pre_transport', b, 'pre_return'))
+        w.grip(b, lifted_to=w.pos[b, 2]+s.bands.lift_kf)
+        d, memory, _ = self.decide(s, w, self.wrist_over(s, w.pos[b, :2], b), memory=memory)
+        self.assertEqual((d.type1, d.box1), ('pre_return', b))
+
+    def test_pp_keyframe_targets(self):
+        s = self.with_bands(order='nearest', design='pp4')
+        w, b = World(s), 1
+        d, _, state = self.decide(s, w, self.wrist_over(s, w.pos[b, :2], b, s.clearance(b, 0.)-s.offset(b)[2]))
+        g1, g2 = subgoal_specs(d, state, s)
+        self.assertEqual((g1.type, g1.box), ('pre_transport', b))
+        (mb, pos, _), = g1.moves
+        self.assertEqual(mb, b)
+        np.testing.assert_allclose(pos, np.r_[w.pos[b, :2], w.size[b, 2]/2+s.bands.lift_kf], atol=1e-9)
+        w.grip(b, lifted_to=w.size[b, 2]/2+.05)
+        w.pos[b, :2] = s.goal
+        d, _, state = self.decide(s, w, HIGH)
+        g1, _ = subgoal_specs(d, state, s)
+        self.assertEqual((g1.type, g1.box), ('pre_return', b))
+        (mb, pos, _), = g1.moves
+        np.testing.assert_allclose(pos, np.r_[s.goal, w.size[b, 2]/2], atol=1e-9)       # on the (empty) zone
+        np.testing.assert_allclose(g1.wrist, pos-s.box_offset(b, 'pre_retreat')+np.r_[0, 0, s.bands.raise_kf],
+                                   atol=1e-9)
+        np.testing.assert_allclose(g1.fingers, s.fingers(b, 'pre_retreat'))
+
+
+class SwitchingV3(unittest.TestCase):
+    """Bands.switching 'v3': each kf8 switch fires once its keyframe is reached (geometry, finger closure);
+    every case below is a fixed point or a contact test under v2."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.env, cls.scene = env_and_scene()
+        cls.v3 = replace(cls.scene, bands=Bands(switching='v3'))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.close()
+
+    def decide(self, scene, world, wrist=HIGH, fingers=None):
+        return classify(world.rows(), qpos_with(scene, wrist, fingers), scene, Memory())[0]
+
+    def fingers_at(self, scene, b, c):
+        """Finger qpos at closure c for box b (flexion joints interpolated, the rest at the open profile)."""
+        o = np.asarray(scene.profiles[b]['open'], float)
+        cl = np.asarray(scene.fingers(b, 'pre_lift'), float)
+        f = scene.finger_flex
+        out = o.copy()
+        out[f] = o[f]+c*(cl[f]-o[f])
+        return out
+
+    def test_defaults_and_closure_scale(self):
+        self.assertEqual(Bands().switching, 'v2')
+        with self.assertRaises(ValueError):
+            Bands(switching='v4')
+        w, b = World(self.v3), self.v3.order[0]
+        for c in (0., .5, 1.):
+            q = qpos_with(self.v3, HIGH, self.fingers_at(self.v3, b, c))
+            state = predicates(w.rows(), q, self.v3)
+            self.assertAlmostEqual(closure(state, self.v3, b), c, places=6)
+
+    def test_grasp_pose_band_is_looser(self):
+        w, b = World(self.v3), self.v3.order[0]
+        at = w.pos[b]-self.v3.box_offset(b, 'pre_close')+np.r_[.01, 0, 0]      # 1 cm off the grasp pose
+        self.assertEqual(self.decide(self.scene, w, at).type1, 'pre_close')
+        self.assertEqual(self.decide(self.v3, w, at).type1, 'pre_lift')
+
+    def test_closed_at_the_grasp_pose_lifts_without_a_contact_grip(self):
+        w, b = World(self.v3), self.v3.order[0]
+        at = w.pos[b]-self.v3.box_offset(b, 'pre_close')
+        closed = self.fingers_at(self.v3, b, 1.)
+        self.assertEqual(self.decide(self.scene, w, at, closed).type1, 'pre_lift')        # v2: waits for grip
+        d = self.decide(self.v3, w, at, closed)
+        self.assertEqual((d.type1, d.box1, d.rule), ('pre_transport', b, 'closed'))
+        self.assertEqual(self.decide(self.v3, w, at, self.fingers_at(self.v3, b, .5)).type1, 'pre_lift')
+
+    def test_closed_beside_the_box_reopens(self):
+        w, b = World(self.v3), self.v3.order[0]
+        off = w.pos[b]-self.v3.box_offset(b, 'pre_close')+np.r_[0, 0, .022]      # 2.2 cm above the grasp pose
+        d = self.decide(self.v3, w, off, self.fingers_at(self.v3, b, 1.))
+        self.assertEqual((d.type1, d.rule), ('pre_close', 'reopen'))
+
+    def test_set_down_releases_before_the_support_contact(self):
+        s, w = self.v3, World(self.v3)
+        a, b = s.order[0], s.order[1]
+        w.to_zone(a)
+        w.grip(b, lifted_to=w.size[a, 2]+w.size[b, 2]/2+.004)                      # 4 mm above the base, held
+        w.pos[b, :2] = w.pos[a, :2]+.005
+        self.assertEqual(self.decide(self.scene, w).type1, 'pre_release')
+        d = self.decide(s, w, fingers=self.fingers_at(s, b, 1.))
+        self.assertEqual((d.type1, d.box1, d.rule), ('pre_retreat', b, 'set_down'))
+
+    def test_half_open_hand_on_the_tower_counts_as_released(self):
+        s, w = self.v3, World(self.v3)
+        a, b = s.order[0], s.order[1]
+        w.to_zone(a)
+        w.stack(b, a)
+        w.grip(b)                                                                  # still touching it
+        half = self.fingers_at(s, b, .4)
+        self.assertEqual(self.decide(self.scene, w, fingers=half).type1, 'pre_retreat')   # v2: waits for open
+        d = self.decide(s, w, fingers=half)
+        self.assertEqual((d.type1, d.box1), ('pre_return', b))
+        self.assertEqual(self.decide(s, w, fingers=self.fingers_at(s, b, .8)).type1, 'pre_retreat')
 
 
 class RestQuat(unittest.TestCase):

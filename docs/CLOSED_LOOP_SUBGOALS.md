@@ -66,6 +66,30 @@ last 5 control steps.
   in the air logs lost and then tipped once it rests on the table.
 - **Tuning.** `evaluate.py --rule-bands JSON` overrides any `rules.Bands` field for one run (recorded in
   `report.json` as `rule_bands`).
+- **Variants without privileged choices** (2026-12-10; MEMO F15–F18). The defaults are rules v2 (R2d).
+  - `order`: `controller` = (height, −mass), the default. `nearest` = the table box nearest the hand's grasp
+    point; when the two nearest are within `order_tie` (5 cm), take the one with smaller y. `short_nearest` =
+    short boxes (as they lie) first, then nearest. Mass is barely in the latent; positions near the hand are.
+  - `design`: `kf8` = the 8 types above, the default. `pp4` = approach, grasp, carry, place. `pp2` = grasp,
+    place (`rules.pp_decision`).
+    - The pp designs reuse the type names: pre_descend = approach, pre_transport = grasp keyframe (box raised
+      `lift_kf` = 3 cm in the closed hand), pre_lower = carry, pre_return = place keyframe (box on the tower,
+      hand open and raised `raise_kf` = 4 cm).
+    - Place mode: from a gripped box lifted to lift_kf − 5 mm, until the box rests on the tower and the open
+      hand is back up near the place keyframe.
+  - Example: `--rule-bands '{"design": "pp4", "order": "nearest"}'`.
+  - `switching`: `v2` = the tests above (the default). `v3` = every kf8 switch fires once its keyframe is
+    reached, judged on what the image shows (MEMO F20, F21):
+    - grasp pose within `grasp_pose3` (1.2 cm);
+    - lift (pre_transport) once the finger closure (0 = open profile, 1 = calibrated closed-on-box posture)
+      is ≥ `closed` (0.85 to enter, 0.70 to stay), with no contact grip test;
+    - closed beside the box without holding it → pre_close ("reopen", retry);
+    - a held box whose bottom is within `set_down` (6 mm) of the tower top → release;
+    - released once the closure is ≤ `opened` (0.5), not fully open.
+    - Thresholds come from c0: carried boxes sit at closure 0.84–0.95 (p5), v2's lift switch at a median of
+      0.98, its release at 0.26.
+  - Settled 2026-12-10 (O1–O6): `order: short_nearest` with kf8. Under nearest, the policy stalls on tall boxes
+    first; pp4 / pp2 double the grasp failures.
 - **Flags.** bit0 = a failure event happened earlier in the episode. bit1 = recovering: the active box had a
   failure, or the hand-agnostic tower is below its maximum. bit2 = driven by a subgoal network.
 
