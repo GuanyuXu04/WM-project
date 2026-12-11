@@ -88,6 +88,17 @@ last 5 control steps.
     - released once the closure is ≤ `opened` (0.5), not fully open.
     - Thresholds come from c0: carried boxes sit at closure 0.84–0.95 (p5), v2's lift switch at a median of
       0.98, its release at 0.26.
+  - `switching: v3.1` = v3 plus latent progress (MEMO F23, F24). d = ‖z − g1‖² / gap2 of the target emitted in
+    the previous block, computed from the encoder latents in the main process and passed to the env worker with
+    the "act" message (one block late, as the agent would at deployment). Logged as `rule_reach_d`.
+    - d < `reach_d` (0.03), or no progress for `converge_blocks` (3) with d < `converge_d` (0.15): advance to
+      the next keyframe. The advance is latched while the state test is one stage behind.
+    - No progress for `watchdog_blocks` (15) with d ≥ 0.15 in a grasp phase: back off one keyframe
+      (pre_close → pre_descend, pre_lift / pre_transport → pre_close).
+    - Excluded: a gripped pre_lift, whose target is the live hand; it lifts once the fingers stop closing. For
+      pre_release, "reached" does not count (only "converged" does).
+    - `--save-latents` also stores the state-only decision (`type1_raw`, `box1_raw`) for a frame-wise
+      classifier. `pack` records `rule_bands` and refuses to merge folders labelled with different bands.
   - Settled 2026-12-10 (O1–O6): `order: short_nearest` with kf8. Under nearest, the policy stalls on tall boxes
     first; pp4 / pp2 double the grasp failures.
 - **Flags.** bit0 = a failure event happened earlier in the episode. bit1 = recovering: the active box had a

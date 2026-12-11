@@ -465,6 +465,11 @@ class EpisodeEnv:
             out['rule'] = self.subgoaler.update(self.step_i)
         return frame, out
 
+    def rule_progress(self, d):
+        """Latent distance (gap2) of this block's frame to the rule's g1, for rules v3.1 (used at the next block)."""
+        if self.subgoaler is not None:
+            self.subgoaler.progress(d)
+
     def goal_images(self):
         """Synthesized rule (g1, g2) frames (2, 128, 256, 3) if they changed since the last call, else None."""
         return None if self.subgoaler is None else self.subgoaler.take_images()
@@ -568,6 +573,8 @@ class LatentLog:
         rule = truth['rule']
         self.rows.append(dict(z=z, g1=rule_z[0], g2=rule_z[1], driver_goal=driver, g2_valid=rule['valid2'],
                               type1=TID[rule['type1']], type2=TID[rule['type2']], box1=rule['box1'], box2=rule['box2'],
+                              type1_raw=TID[rule.get('raw_type') or rule['type1']],
+                              box1_raw=rule['box1'] if rule.get('raw_box') is None else rule['raw_box'],
                               placed=truth['placed'], flags=rule['flags'] | (NET_DRIVEN if net_driven else 0),
                               step=truth['step'], qpos=extra['qpos']))
 
@@ -576,7 +583,7 @@ class LatentLog:
             return None
         cols = {k: [r[k] for r in self.rows] for k in self.rows[0]}
         dtypes = dict(z=np.float16, g1=np.float16, g2=np.float16, driver_goal=np.float16, g2_valid=bool,
-                      type1=np.int8, type2=np.int8, box1=np.int8, box2=np.int8, placed=np.int8, flags=np.uint16,
+                      type1=np.int8, type2=np.int8, box1=np.int8, box2=np.int8, type1_raw=np.int8, box1_raw=np.int8, placed=np.int8, flags=np.uint16,
                       step=np.int32, qpos=np.float32)
         arrays = {k: np.asarray(np.stack(v) if k in ('z', 'g1', 'g2', 'driver_goal', 'qpos') else v, dtypes[k])
                   for k, v in cols.items()}
@@ -678,7 +685,10 @@ def run_episode(job):
         rd = rule_distances(agent, rule_z, gap2) if kind != 'rule' else {}
         if rd:
             dists.append(rd['rule_d1'])
-        record = dict(obs, **agent.diag(), **rd) if keep else None
+        reach = rule_reach(agent.frames[-1], rule_z, gap2) if ep.subgoaler is not None else None
+        ep.rule_progress(reach)
+        record = dict(obs, **agent.diag(), **rd, **({} if reach is None else dict(rule_reach_d=round(reach, 4)))) \
+            if keep else None
         if log is not None:
             log.add(_np(agent.frames[-1]), _np(rule_z), _np(agent.goal), obs, extra_fields, kind == 'subgoal')
         if keep and (video or diag['block_log'] or kind == 'keyframe'):
@@ -702,6 +712,13 @@ def _gap2():
     return GAP2
 
 
+def rule_reach(z, rule_z, gap2):
+    """||z - rule g1||^2 / gap2 (the rules' v3.1 progress signal), or None before the first rule latents."""
+    if rule_z is None:
+        return None
+    return float((z.float()-rule_z[0].float()).square().sum()/gap2)
+
+
 def _env_worker(conn, gpu, task_kwargs, resolution):
     """vec engine: one CPU process running EpisodeEnv episodes on request (physics + EGL rendering)."""
     signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -716,6 +733,8 @@ def _env_worker(conn, gpu, task_kwargs, resolution):
             ep = EpisodeEnv(kind, seed, sample_seed, task_kwargs, resolution, video, diag, goals)
             conn.send(('obs',)+ep.observe()+(ep.goal_images(), ep.latent_fields()))
         elif msg[0] == 'act':
+            if len(msg) > 3:
+                ep.rule_progress(msg[3])
             if ep.act(msg[1], msg[2]):
                 conn.send(('done', ep.result()))
                 ep = None
@@ -827,14 +846,17 @@ class VecRunner:
                 if st['log'] is not None:
                     st['log'].add(z_np[k], _np(torch.stack(st['rule_z'])), _np(agents[k].goal), obs[s][1], obs[s][3],
                                   self.kind == 'subgoal')
+                reach = rule_reach(zs[k], st['rule_z'], getattr(agents[k], 'gap2', None) or _gap2()) \
+                    if st['diag'].get('rules') else None
                 record = None
                 if st['keep']:
-                    record = dict(obs[s][1], **agents[k].diag(), **dists[k])
+                    record = dict(obs[s][1], **agents[k].diag(), **dists[k],
+                                  **({} if reach is None else dict(rule_reach_d=round(reach, 4))))
                     if st['log_blocks']:
                         st['blocks'].append(record)
                 if st['video'] and hasattr(agents[k], 'video_diag'):
                     record = dict(record, **agents[k].video_diag())
-                self.conns[s].send(('act', blocks[k], record if st['video'] else None))
+                self.conns[s].send(('act', blocks[k], record if st['video'] else None, reach))
 
     def close(self, kill=False):
         for conn, proc in zip(self.conns, self.procs):
@@ -1030,7 +1052,7 @@ def main():
                         encoder=_rel(Path(wm)) if wm else _policy_encoder(checkpoint), config=config,
                         subgoal_net=extra and extra.get('subgoal_net'), postures=_rel(args.postures), gap2=_gap2(),
                         split=args.split, start_seed=args.start_seed, scenes=len(seeds), sample_seeds=args.sample_seeds,
-                        commit=commit, condition=args.kind), indent=1))
+                        commit=commit, condition=args.kind, rule_bands=args.rule_bands), indent=1))
                 per_seed = {ss: [None]*len(seeds) for ss in args.sample_seeds}
                 if engine == 'vec':
                     if runner is not None:

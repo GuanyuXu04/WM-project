@@ -3,7 +3,7 @@
 This is the lab notebook for this line of work. **Update it after every run, result or decision.**
 - Runbooks: `docs/GOAL_CONDITIONED_POLICY.md` (the policies), `docs/CLOSED_LOOP_SUBGOALS.md` (rule subgoals, DAgger data,
   simplified generator; written as the code lands), `docs/KEYFRAME_SUBGOAL_GENERATOR.md` (legacy generators v1/v2).
-- Last updated: 2026-12-10 20:15 EST (F21: rules v3 implemented, O7 command in §5; F20: where kf8 gets stuck; kf8 + short_nearest kept). **G0 fails the decisions, and the frame-averaged metrics hid it (F14). The
+- Last updated: 2026-12-10 22:45 EST (O8: v3.1 keeps the level, idling −80%; C2a (v3.1) started by the user; training code being written; F24). **G0 fails the decisions, and the frame-averaged metrics hid it (F14). The
   biggest decision, the next box by mass, is barely encoded in the frozen latent (F15).**
   - Decision accuracy (does the predicted latent pick the right (type, box) label of its episode?) on val: 92% of
     all frames, but 81.5% at the first block after a label switch, and 69–73% when the next box is chosen among
@@ -241,6 +241,15 @@ episodes (3.58 vs 3.62).
 
 | O5 | `rule3-tune-100-pp4-short` | `design: pp4, order: short_nearest` | 4 | short first, then nearest | 3.62 | 3.39 | 60% | vs O2 −0.04 [−0.22, +0.14] | vs O2 −0.02 [−0.29, +0.25] |
 | O6 | `rule3-tune-100-pp2-short` | `design: pp2, order: short_nearest` | 2 | short first, then nearest | 2.89 | 2.22 | 21% | vs O2 −0.77 [−0.98, −0.56] | vs O2 −1.19 [−1.52, −0.86] |
+
+| O7 | `rule4-tune-100-v3` | `order: short_nearest, switching: v3` | 8 | short first, then nearest | 3.66 | 3.26 | 59% | vs O2 +0.00 [−0.14, +0.14] | vs O2 −0.15 [−0.43, +0.13] |
+
+| O8 | `rule4-tune-100-v31` | `order: short_nearest, switching: v3.1` | 8 | short first, then nearest | 3.64 | 3.37 | 62% | vs O2 +0.00 [−0.14, +0.14] | vs O2 −0.04 [−0.26, +0.18] |
+
+O8 vs O7: max −0.02 [−0.16, +0.12]. Idle stretches (≥ 20 blocks, hand < 3 mm per block): O2 650 blocks, O7 594,
+**O8 127** (pre_retreat 55, pre_close after a latent advance 27, reopen 23, pre_transport 22). v3.1 removes about
+80% of the oracle's idling at the same task level. **Decision (the user, 2026-12-10 ≈ 22:45 EST; deadline
+2026-12-11): collect C2a with v3.1 now, then train.**
 
 O5 ties O2 on the task metric, but tall-box grasp failures per attempt double (0.16 vs 0.07; drops per lift 0.28 vs
 0.23). O6 is clearly worse: grasp failures 0.29 / 0.41 (short / tall), 2.09 rule stalls per episode, 126
@@ -979,15 +988,15 @@ Claude, on the user's go-ahead; `rules.Bands.switching = 'v3'`, default `v2`, so
 - **v3 changes, all in `raw_decision`:**
   - wrist at the grasp pose within 1.2 cm (enter) / 2 cm (stay), instead of 7 / 15 mm;
   - lift (pre_transport) once closure ≥ 0.85 (stay 0.70), at the grasp pose or for a gripped resting box. No
-    contact grip and no finger-settle test. Removes the "closed on the box, no grip registered" fixed point
-    (108 blocks in scene 220023);
+    contact grip and no finger-settle test. Meant to remove the "closed on the box, no grip registered"
+    fixed point (108 blocks in scene 220023). O7: grasp-phase idling remains (F22);
   - closed within 3 cm of the box but off the grasp pose, not holding it → pre_close ("reopen"): an open-hand
     target, so the planner's score sees the change (F18);
   - "closing" (pre_lift before the pose) is detected by closure > 0.3 instead of a hand contact;
   - a box in the hand whose bottom is within 6 mm (stay 15 mm) of the tower top and within 2.5 cm in xy →
     release (pre_retreat "set_down"). No wait for the support contact, so a crooked box is still let go;
   - released = closure ≤ 0.5 (in placing, done and at-tower cases). Removes the "hand pressed on a leaning
-    box cannot open fully" fixed point (F12).
+    box cannot open fully" fixed point (F12); confirmed in O7 (placing idle 136 → 0 blocks, F22).
   - The failed-lift exit was already there: a hand that rises without the box falls back to pre_close by
     position.
 - **Checks by Claude:**
@@ -997,6 +1006,128 @@ Claude, on the user's go-ahead; `rules.Bands.switching = 'v3'`, default `v2`, so
     branches fire ("closed" 55 blocks, "set_down" 11, closure-based "closing" 25). Too small for any reading.
 - **Not done yet:** the generator side of F20 (discrete decision + latent, hysteresis at deployment) and the
   deployment watchdog.
+
+**F22. O7 (rules v3) keeps O2's level; v3 removes the placing stall but not the grasp-phase idling; 3,000 scenes
+sit on the data plateau** (2026-12-10 ≈ 21:10 EST; O7 is the user's run, the analysis Claude's.)
+- **O7 vs O2** (paired, 100 tuning episodes): max +0.00 [−0.14, +0.14], final −0.15 [−0.43, +0.13], success
+  59% vs 58%.
+  - Faster: median step of the 1st–4th placement 272 / 622 / 1005 / 1457 vs 283 / 646 / 1044 / 1509.
+  - Grasp failures per attempt (short / tall): 0.07 / 0.06 vs 0.05 / 0.07. Drops per lift: 0.08 / 0.21 vs
+    0.09 / 0.23. Collapses per episode: 0.30 vs 0.21. The rise in collapses may be the earlier set-down
+    release; not resolved at n = 100.
+- **Idle stretches** (≥ 20 blocks with one rule label, hand < 3 mm per block):
+  - O2: 650 blocks (pre_lift "closing" 329, pre_retreat "placing" 136, pre_close 105, pre_lift at grasp pose
+    56, pre_transport 24).
+  - O7: 594 blocks (pre_lift "closing" 259, pre_close 155, pre_lift at grasp pose 93, pre_transport "closed"
+    87).
+  - The placing stall is gone. The grasp-phase idling remains, about 1.8% of blocks.
+  - Suspect: some grasps stop below the 0.85 closure threshold. c0's carried boxes sit at 0.84–0.95 at p5, so
+    the hand at a fully closed grasp still reads "closing". Not verified: the block logs carry no finger qpos;
+    `--log-fingers` would show it.
+- **Learning curves on c0** (MLP probes; scenes subsampled; val decision moments for the box, val frames
+  within 2 blocks of a phase switch for the type, c0's v2 types as a proxy):
+
+  | train scenes | next box (short first, then nearest; z_0 + z_t), exact / valid | phase type near switches (z_t..t−2) |
+  |---|---|---|
+  | 337 (12.5%) | 76.7% / 77.4% | 90.2% |
+  | 674 (25%) | 85.8% / 86.5% | 91.0% |
+  | 1,349 (50%) | 87.8% / 87.9% | 91.5% |
+  | 2,698 (100%) | 88.6% / 89.1% | 91.7% |
+
+  - Doubling 1,349 → 2,698 scenes adds 0.8 pp (box) and 0.2 pp (phase). With these inputs the ceiling is what
+    z carries (F17 / F18), not the amount of data.
+  - 3,000 rule-driven scenes are enough for round 0. More data is better spent on DAgger rounds (states the
+    generator itself produces) than on more oracle-driven scenes.
+- **Disk:** 397 GB free. c0 takes 3.4 GB (1.7 GB raw parts + 1.7 GB packed); c2 will be about the same.
+
+**F23. Switching on "latent reached" (the user's question); v3 has its own fixed point** (2026-12-10 ≈ 21:40
+EST; c0 inference by Claude, no runs.)
+- **Privileged source vs visible content.** The rules read the simulator, but a label is learnable when the
+  quantity it thresholds is visible in z.
+  - v3's four new tests threshold visible quantities: wrist (z error 1–2 mm vs a 1.2 cm band), finger closure
+    (R² 0.985), box lift (2 mm) and tower top (4 mm). The 6 mm set-down band is close to the combined error,
+    so a ±1-block ambiguity there.
+  - The case structure still runs on contact-defined predicates: `held` (lifted with hand contact), `grip`
+    (≥ 2 hand parts with the thumb), `on_support` / `placed` (support contacts), `touch`, and `lost` (ground
+    contact). Mostly they coincide with visible geometry; at their edges they are as invisible as v2's tests.
+- **v3 fixed point (code).** Once a box is gripped, the pre_lift target is the live hand: `_hand_closed` returns
+  the live fingers and the live box offset, so g1 equals the current state and the planner sees it as reached.
+  - v2 moved on when the fingers stopped moving ("settled"). v3 waits for closure ≥ 0.85.
+  - A grip that registers below 0.85 therefore never advances. c0: 5% of v2's lift switches happen at closure
+    ≤ 0.84.
+  - O7's remaining grasp idling (pre_lift "closing" 259 blocks, at grasp pose 93) fits this, plus targets the
+    fingers cannot reach (a box blocks them below the calibrated posture). Not verified with finger logs.
+- **Latent distance to the current rule g1** (c0, failure-free blocks; squared L2 / gap2, the planner's unit):
+
+  | g1 type | last block before the rule switches: p10 / median / p90 | 3+ blocks earlier: p10 / median |
+  |---|---|---|
+  | pre_descend | 0.013 / 0.028 / 2.44 | 0.44 / 1.67 |
+  | pre_close | 0.005 / 0.017 / 0.041 | 0.27 / 0.61 |
+  | pre_lift | 0.000 / 0.000 / 0.000 (live target) | 0.003 / 0.28 |
+  | pre_transport | 0.006 / 0.016 / 0.028 | 0.27 / 0.73 |
+  | pre_lower | 0.006 / 0.013 / 0.021 | 0.16 / 0.62 |
+  | pre_release | 0.007 / 0.026 / 0.074 | 0.21 / 0.41 |
+  | pre_retreat | 0.076 / 0.174 / 0.312 | 0.68 / 1.03 |
+  | pre_return | 0.171 / 0.314 / 0.469 | 0.71 / 0.99 |
+
+- **Reading.**
+  - As a "when" signal, latent reached works. For 6 of 8 types the rule switches at 0.013–0.028, far below the
+    0.16+ of three blocks earlier, so ε ≈ 0.03 matches the rule. pre_retreat / pre_return switch earlier
+    (0.17 / 0.31): the state test fires first there.
+  - It cannot be the "whether it worked" signal (F18): a missed grasp is 0.0034 from the grasp keyframe, and a
+    box fallen beside the tower 0.057 from the place keyframe.
+  - It cannot handle an unreachable target either: the distance never gets small, the every-80 stall of §1
+    item 3.
+  - It is exactly computable at deployment from z and the generator's own subgoal, so the student need not
+    learn it.
+- **Proposal (rules v3.1, not implemented):**
+  - A forward switch fires on the visible state test, or on latent reached (d < 0.03), or on latent converged
+    (d has stopped falling for 3 blocks and d < 0.15).
+  - Outcome checks stay state-based and visible and can send it back: the box not rising, so reopen; the box
+    fell, so grasp it again.
+  - A latch keeps a latent advance from being undone by the one-stage-behind state test. Only deeper
+    regressions count as failures.
+  - Converged far (d ≥ 0.15) for N blocks → back off one keyframe: the watchdog.
+  - The oracle computes d from the same encoder latents, so the labels match deployment. Plumbing: z lives in
+    the main process and the rule in the env worker, so d travels with the "act" message (one block late,
+    the same at deployment).
+  - Check: O8 (v3.1) vs O2 / O7 on the tuning set, with idle stretches and grasp failures, before C2a.
+
+**F24. Rules v3.1 implemented: latent progress on top of v3** (2026-12-10 ≈ 22:30 EST, Claude, on the user's
+go-ahead; `Bands.switching = 'v3.1'`, default still `v2`.)
+- **Mechanism.** d = ‖z − g1‖² / gap2 of the target emitted in the previous block, from the encoder latents in
+  the main process; it reaches the env worker with the "act" message, one block late.
+  - Reached: d < 0.03.
+  - Converged: no improvement of the best d by 0.005 for 3 blocks, with d < 0.15.
+  - Either one advances to the next keyframe. The advance is latched while the state test is one stage
+    behind; the state test ahead, two or more stages behind, or another box releases the latch.
+  - Watchdog: 15 blocks without progress with d ≥ 0.15 in a grasp phase → back off one keyframe (pre_close →
+    pre_descend, pre_lift / pre_transport → pre_close). The back-off is held until its own target is reached.
+  - Exceptions:
+    - a gripped pre_lift (live-hand target, d ≡ 0) lifts once the fingers stop closing ("settled"), which
+      fixes F23's v3 fixed point;
+    - pre_release releases only on "converged", not "reached" (2 cm of wrist error is d ≈ 0.03).
+- **Data.** `--save-latents` now also stores the state-only decision (`type1_raw`, `box1_raw`, before the latent
+  layer and the hysteresis).
+  - The latent layer depends on history (latch, progress counters), so a frame-wise network cannot learn it.
+  - The deployment agent should run it itself, from z and its own subgoal, on top of a classifier trained on
+    the state-only decision (model B).
+  - `pack` records `rule_bands` (from `info.json`, or the run's `report.json` for older folders) and refuses to
+    merge folders labelled with different bands.
+- **Checks by Claude:**
+  - `tests.test_rules` 31 (4 new for v3.1), plus `test_subgoal_net` and `test_goal_policy`: 44 tests pass.
+  - Smoke tests: vec engine 4 tuning scenes, proc engine 1 scene. Every block carries `rule_reach_d`, and
+    "reached" advances fire (5 and 2).
+  - `--save-latents` on 2 train scenes → `pack` (refuses c0-a alongside; alone it writes `type1_raw` /
+    `box1_raw` and `rule_bands`) → `train_subgoal.load_dataset` loads it.
+  - Emitted and state-only decisions differ on 3 of 555 rows.
+- **Expected effect on O7's grasp idling** (to be measured in O8):
+  - gripped below closure 0.85: fixed ("settled");
+  - fingers blocked short of the calibrated posture, or the hand stopped within ~1 cm of the grasp pose:
+    "converged" advances if d < 0.15, otherwise the watchdog backs off after 15 blocks;
+  - closed but not lifting (pre_transport): the watchdog reopens.
+  - Every grasp-phase stall is now bounded (3 or 15 blocks); whether the exit then succeeds is up to the
+    policy.
 
 ## 5. Plan: closed-loop subgoal generator (approved 2026-12-05 ≈ 23:20 EST)
 
@@ -1631,6 +1762,75 @@ $PY -m assignment.training.planning.compare rule3-tune-100-shortnear rule4-tune-
 $PY -m assignment.training.subgoal.failure_table rule3-tune-100-shortnear rule4-tune-100-v3
 ```
 
+**After O7, if it keeps O2's level (2026-12-10 ≈ 20:40 EST; the user's plan): collect with v3, then train two
+generators.**
+- Two generators on the same data: (A) plain L2 on g1; (B) classify the decision first, then regress g1 for
+  that decision.
+- The collection needs no code change. The latents' `info.json` does not record `rule_bands`, but its `run`
+  field points to the run's `report.json`, which does.
+- Scenes (changed 2026-12-10 ≈ 20:50 EST after the user asked why new seeds): the same 3,000 train scenes as
+  c0-a (230000–233787).
+  - Train-split scenes are i.i.d., and c2 will never be pooled with c0: their labels differ. So new seeds buy
+    nothing.
+  - The same scenes make G0 and the new generators directly comparable. The scene-level val split
+    (`labels.gen_split`, a hash of the seed) gives the same 302 val scenes, and only the labels and the driving
+    rule differ.
+  - Training data must still stay off the tuning set (220000–220121) and the val benchmark (100000+).
+Run O8 first; C2a uses v3.1 if O8 keeps O2's level (changed 2026-12-10 ≈ 22:30 EST, F24).
+```bash
+# O8 rules v3.1 (v3 + latent progress: reached / converged advance, watchdog back-off) with short boxes first, then nearest (~8 min)
+$PY -m assignment.training.planning.evaluate checkpoints/policy/p-goal/policy.pt \
+  --world-model checkpoints/stack-baseline/smwm-c3.pt --kind rule --rule-bands '{"order": "short_nearest", "switching": "v3.1"}' \
+  --split train --start-seed 220000 --scenes 100 --sample-seeds 0 --block-log --videos 6 \
+  --configs '{"candidates":16,"generate":16,"execute":1,"policy_goal":true}' \
+  --run-name rule4-tune-100-v31 2>&1 | tee planning_eval/rule4-tune-100-v31.out
+```
+```bash
+# O8-cmp paired comparison of max placed against O2 (v2 switches) and O7 (v3)
+$PY -m assignment.training.planning.compare rule3-tune-100-shortnear rule4-tune-100-v3 rule4-tune-100-v31
+```
+```bash
+# O8-cmp the same pairing on boxes still stacked at the end
+$PY -m assignment.training.planning.compare rule3-tune-100-shortnear rule4-tune-100-v3 rule4-tune-100-v31 --metric final_count
+```
+```bash
+# C2a rules v3.1 oracle (kf8, short boxes first then nearest, v3.1 switches) on c0-a's 3,000 train scenes 230000–233787, one sample seed, saving per-block latents, rule labels and the state-only decision (~3.6 h with the GPU to itself)
+$PY -m assignment.training.planning.evaluate checkpoints/policy/p-goal/policy.pt \
+  --world-model checkpoints/stack-baseline/smwm-c3.pt --kind rule --rule-bands '{"order": "short_nearest", "switching": "v3.1"}' \
+  --split train --start-seed 230000 --scenes 3000 --sample-seeds 0 --videos 4 \
+  --configs '{"candidates":16,"generate":16,"execute":1,"policy_goal":true}' \
+  --save-latents dataset/subgoal/c2-a --run-name rule4-c2-a 2>&1 | tee planning_eval/rule4-c2-a.out
+```
+```bash
+# C2-pack flat training set from c2-a (works mid-collection too: it takes the finished episodes)
+$PY -m assignment.training.subgoal.pack dataset/subgoal/c2-a --out dataset/subgoal/c2
+```
+- **Code still to write (Claude, during the collection; not started):**
+  1. `pack`: record and check `rule_bands`, so folders with different labels are never merged.
+  2. Decision labels: 20 classes. pre_descend / pre_close / pre_lift × the target box's place (its starting
+     slot 0–3 while it sits there, 4 = off its slot) = 15, plus the 5 carry / place types (target = the box in
+     the hand or just placed) = 5. Targets are defined by position, not by box identity, which z barely
+     carries (F15). Computed from type1, box1 and the stored qpos.
+  3. Inputs: optional z_0 (the episode's first frame) besides the last 3 latents (F20: +8 pp on the box
+     choice).
+  4. Model B: a classifier network (cross-entropy) and a class-conditioned g1 regressor (L2, trained on the
+     true class). Two networks, two losses, no weight between them. A uses the same inputs and trunk without
+     the class.
+  5. `train_subgoal` log, one line per eval:
+     - train / val loss (gap2);
+     - decision accuracy on all frames and at switches, train and val, for the final latent (nearest label of
+       the episode, comparable between A and B);
+     - B's class accuracy;
+     - valid box choice (the right height class).
+     - The hold and 1-NN baselines are printed once at the start; the tables go to TensorBoard only.
+     - best.pt = the best val decision accuracy at switches.
+  6. Agent (`ExternalSubgoalAgent`):
+     - keeps z_0 and loads either kind;
+     - for B, hysteresis per episode: a backward change of the class needs 2 consecutive blocks, as in the
+       rule;
+     - logs the chosen class in the block log.
+  7. Tests and smoke runs (a few hundred training steps; 2 scenes closed loop).
+
 ## 6. Decisions log
 - **2026-12-03 → 12-04.** Keyframe generators v1 → v2 (drop the two midpoints, second head) → v2-10t; all tie e9 with
   the course policy.
@@ -1747,3 +1947,17 @@ $PY -m assignment.training.subgoal.failure_table rule3-tune-100-shortnear rule4-
   `short_nearest`. The new labels depend only on what the latent sees (how well height is seen was still open:
   F20). Asked how kf8's subgoal switching and stalls get solved. Analysis and proposal in F20.
 - **2026-12-10 ≈ 19:45 EST (user).** Implement rules v3 (F20 items 1–2). Done (F21); O7 command in §5.
+- **2026-12-10 ≈ 20:40 EST (user).** v3 committed (`b9e31d8`). If O7 keeps O2's level: collect data and train
+  two generators side by side (plain L2, and classify-then-L2). Asked how much of the collection and training
+  code has to change. Plan and the C2a command in §5.
+- **2026-12-10 ≈ 21:00 EST (user).** Asked whether 3,000 scenes are enough and whether there is enough disk
+  space. Answer in F22: yes to both (learning curves flat from about 1,350 scenes; 397 GB free). O7 finished
+  meanwhile (§3).
+- **2026-12-10 ≈ 21:30 EST (user).** Asked whether the switch tests depend on privileged information that the
+  student cannot learn, and why not switch on "latent distance below a threshold" as at runtime. Analysis in
+  F23 (a v3 fixed point found; hybrid v3.1 proposed). C2a waits for that decision.
+- **2026-12-10 ≈ 21:50 EST (user).** Implement v3.1; does it also fix the grasp stalls? Done (F24); expected
+  effects listed there, measured by O8 (§5).
+- **2026-12-10 ≈ 22:45 EST (user).** O8 done. The project is due 2026-12-11, so collect and train now whatever the
+  stalls. C2a with v3.1 (§5); Claude writes the two generators' training and deployment code during the
+  collection.

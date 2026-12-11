@@ -41,7 +41,9 @@ Variants (Bands; the defaults above are rules v2 = R2d):
           and raised raise_kf) | 'pp2' grasp, place. See pp_decision; they reuse the kf8 type names.
   switching  'v2' (above: contact grip + settled fingers, 7 mm grasp pose, support contact, fully open fingers) |
           'v3' every kf8 switch fires once its keyframe is reached, judged on geometry and finger closure, with a
-          reopen exit for a hand closed beside the box (see raw_decision; MEMO F20).
+          reopen exit for a hand closed beside the box (see raw_decision; MEMO F20). 'v3.1' = v3 + latent progress: a target reached in
+          the encoder's latent (or as close as it gets) advances to its next keyframe, latched until the state
+          test catches up; no progress far away backs off one keyframe (see _latent_switch; MEMO F23).
 Targets follow FeedbackStackController (cube_pick/mixed_feedback.py): clearance = max(.18, top + h + .06)
 for the box centre, wrist = p - R.center, return height clearance + .04; the place target is the live top
 box. Closed-hand postures and box-in-hand offsets come from grasp_postures.json (the live ones while a box
@@ -76,7 +78,8 @@ FAILURES = ('drop', 'grasp_fail', 'collapse', 'misplaced', 'lost', 'tipped')
 POST_FAILURE, RECOVERY, NET_DRIVEN = 1, 2, 4      # flags bits (save-latents)
 ORDERS = ('controller', 'nearest', 'short_nearest')
 DESIGNS = ('kf8', 'pp4', 'pp2')
-SWITCHING = ('v2', 'v3')
+SWITCHING = ('v2', 'v3', 'v3.1')
+BACKOFF = dict(pre_close='pre_descend', pre_lift='pre_close', pre_transport='pre_close')   # v3.1 watchdog
 SHORT_M = .07               # 'short_nearest': a box lower than this as it lies is short (55 vs 85 mm)
 # g2 after g1, per design ('pre_return' is followed by the first type of the next box, FIRST)
 NEXT_BY = dict(kf8=NEXT, pp4=dict(pre_descend='pre_transport', pre_transport='pre_lower', pre_lower='pre_return'),
@@ -116,6 +119,14 @@ class Bands:
     opened: float = .5                   # v3: closure at or below this counts as released (v2's release median 0.26)
     set_down: tuple = (.006, .015)       # v3: box bottom this close above the tower top (and within place_xy[1] of it
                                          # in xy) counts as set down: release
+    # v3.1 = v3 plus latent progress (MEMO F23): d = ||z - g1||^2 / gap2 of the target emitted last block, from the
+    # encoder (the planner's own distance; at deployment the agent computes it from its own subgoal)
+    reach_d: float = .03                 # d below this: the target is reached -> next keyframe (c0: the rule's own
+                                         # switches sit at 0.013-0.028 median, 3+ blocks earlier at 0.16+)
+    converge_d: float = .15              # no progress for converge_blocks and d below this: as close as it gets -> next
+    progress_d: float = .005             # the best d must improve by this much to count as progress
+    converge_blocks: int = 3
+    watchdog_blocks: int = 15            # no progress this long with d >= converge_d: back off one keyframe (BACKOFF)
 
     def __post_init__(self):
         if self.order not in ORDERS:
@@ -408,6 +419,11 @@ class Memory:
     troubled: set = field(default_factory=set)
     max_count: int = 0
     events: Counter = field(default_factory=Counter)
+    reach_d: float = None       # v3.1: latent distance of the last emitted target (set by RuleSubgoaler.progress)
+    d_target: tuple = None      # the target d_hist belongs to
+    d_hist: list = field(default_factory=list)
+    no_progress: int = 0        # blocks since the best d last improved by progress_d
+    latch: tuple = None         # ('advance' | 'backoff', (type, box)) held against a state test one stage off
 
 
 @dataclass
@@ -420,10 +436,14 @@ class Decision:
     rule: str
     events: list
     flags: int
+    raw_type: str = None        # the state-only decision (raw_decision / pp_decision) before v3.1's latent layer
+    raw_box: int = None         # and the hysteresis: what a frame-wise classifier should learn (the agent replays
+                                # the memory-based layer at deployment)
 
     def record(self):
         return dict(type1=self.type1, box1=self.box1, type2=self.type2, box2=self.box2, valid2=self.valid2,
-                    rule=self.rule, events=self.events, flags=self.flags)
+                    rule=self.rule, events=self.events, flags=self.flags, raw_type=self.raw_type,
+                    raw_box=self.raw_box)
 
 
 def _in(prev, types, box=None):
@@ -500,7 +520,7 @@ def raw_decision(state, scene, memory):
                       -> release, instead of waiting for the support contact
       released        closure <= opened (0.5) instead of fingers back at the open profile"""
     bands, prev = scene.bands, memory.prev
-    v3 = bands.switching == 'v3'
+    v3 = bands.switching in ('v3', 'v3.1')
     n = len(state.pose)
     # 1: a box in the hand (lifted, or gripped and not resting on the tower / zone)
     in_hand = [i for i in range(n) if not state.placed[i] and not state.lost[i] and not state.on_support[i]
@@ -514,6 +534,11 @@ def raw_decision(state, scene, memory):
         if not state.held[b] and v3:   # gripped, still resting on the table: lift once the fingers are closed
             if closure(state, scene, b) >= _band(bands.closed, _in(prev, ('pre_transport', 'pre_lower', 'pre_release'), b)):
                 return 'pre_transport', b, 'closed'
+            # v3.1: the gripped pre_lift target is the live hand (reached by construction), so fingers that stopped
+            # closing on the box below `closed` also lift (v3 waited for 0.85 there: a fixed point, MEMO F23)
+            if bands.switching == 'v3.1' and memory.fingers_prev is not None and \
+                    np.abs(state.fingers-memory.fingers_prev)[scene.finger_flex].max() < bands.finger_settle:
+                return 'pre_transport', b, 'settled'
             return 'pre_lift', b, 'grip_closing'
         if not state.held[b]:      # gripped, still resting on the table
             settled = memory.fingers_prev is None or \
@@ -649,6 +674,63 @@ def pp_decision(state, scene, memory):
     return 'pre_transport', b, 'grasp'
 
 
+def _next_target(prev, state, scene):
+    """The keyframe after prev = (type, box) in the kf8 sequence; after pre_return, the next box's first one."""
+    t, b = prev
+    if t == 'pre_return':
+        b2 = next_box(state, scene, exclude=(b,) if not state.placed[b] else ())
+        return None if b2 is None else ('pre_descend', b2)
+    return (NEXT[t], b)
+
+
+def _latent_switch(new, rule, state, scene, memory):
+    """v3.1 on top of the state tests (kf8): (emit, rule), or (None, rule) to fall through to the hysteresis.
+    d (memory.reach_d) is the latent distance of the target emitted last block (memory.prev).
+      reached    d < reach_d, and the state test still asks for that target -> its next keyframe
+      converged  no progress for converge_blocks and d < converge_d -> its next keyframe
+      watchdog   no progress for watchdog_blocks and d >= converge_d, in a grasp phase -> back off (BACKOFF)
+    A latent advance is latched against a state test one stage behind (the test has not caught up); a back-off
+    is latched against a state test one stage ahead until the back-off target is reached. Anything else (the
+    state test ahead of an advance, two or more stages behind, another box) releases the latch: outcome checks
+    stay with the state, e.g. a box that does not rise with the hand goes back to pre_close.
+    Not used: pre_lift while gripped (its target is the live hand, d = 0 by construction) and reached for
+    pre_release (a 2 cm wrist error is d ~ 0.03; only converged releases there)."""
+    bands, prev = scene.bands, memory.prev
+    d, memory.reach_d = memory.reach_d, None
+    if prev is None or d is None:
+        return None, rule
+    if prev != memory.d_target:
+        memory.d_target, memory.d_hist, memory.no_progress = prev, [], 0
+    h = memory.d_hist
+    memory.no_progress = 0 if not h or d < min(h)-bands.progress_d else memory.no_progress+1
+    h.append(float(d))
+    if memory.latch is not None:
+        kind, lt = memory.latch
+        ds = STAGE[new[0]]-STAGE[lt[0]]
+        if kind == 'advance':
+            hold = new[1] == lt[1] and ds == -1
+        else:
+            hold = new[1] == lt[1] and ds == 1 and prev == lt and \
+                not (d < bands.reach_d or (memory.no_progress >= bands.converge_blocks and d < bands.converge_d))
+        if hold:
+            return lt, rule+':latched'
+        memory.latch = None
+    if new != prev or (prev[0] == 'pre_lift' and state.grip[prev[1]]):
+        return None, rule
+    reached = d < bands.reach_d and prev[0] != 'pre_release'
+    converged = memory.no_progress >= bands.converge_blocks and d < bands.converge_d
+    if reached or converged:
+        nxt = _next_target(prev, state, scene)
+        if nxt is not None:
+            memory.latch = ('advance', nxt)
+            return nxt, rule+(':reached' if reached else ':converged')
+    if memory.no_progress >= bands.watchdog_blocks and d >= bands.converge_d and prev[0] in BACKOFF:
+        back = (BACKOFF[prev[0]], prev[1])
+        memory.latch = ('backoff', back)
+        return back, rule+':backoff'
+    return None, rule
+
+
 def _forward(new, old, design='kf8'):
     if old is None:
         return True
@@ -695,7 +777,12 @@ def classify(rows, qpos, scene, memory=None):
     design = scene.bands.design
     t, b, rule = (raw_decision if design == 'kf8' else pp_decision)(state, scene, memory)
     new = (t, b)
-    if _forward(new, memory.prev, design):
+    latent = None
+    if design == 'kf8' and scene.bands.switching == 'v3.1':
+        latent, rule = _latent_switch(new, rule, state, scene, memory)
+    if latent is not None:
+        emit, memory.back = latent, None
+    elif _forward(new, memory.prev, design):
         emit, memory.back = new, None
     else:
         count = memory.back[2]+1 if memory.back is not None and memory.back[:2] == new else 1
@@ -731,7 +818,7 @@ def classify(rows, qpos, scene, memory=None):
         (RECOVERY if (box1 in memory.troubled or state.count < memory.max_count) else 0)
     memory.prev, memory.state_prev, memory.fingers_prev = emit, state, state.fingers.copy()
     decision = Decision(type1, int(box1), type2, int(box2), bool(valid2), rule,
-                        [dict(event=name, box=int(i)) for name, i in events], int(flags))
+                        [dict(event=name, box=int(i)) for name, i in events], int(flags), t, int(b))
     return decision, state
 
 
@@ -918,6 +1005,11 @@ class RuleSubgoaler:
         out = decision.record()
         out['rendered'] = bool(self.render and self.fresh)
         return out
+
+    def progress(self, d):
+        """v3.1: latent distance (gap2) of the current frame to the g1 emitted at this block; used at the next
+        update (the encoder runs outside the env process, so it arrives one block late, as at deployment)."""
+        self.memory.reach_d = None if d is None else float(d)
 
     def synthesize(self, spec):
         compose(self.scratch, self.env.model, self.env.data, spec, self.scene)

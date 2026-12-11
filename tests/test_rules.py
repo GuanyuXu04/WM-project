@@ -514,6 +514,94 @@ class SwitchingV3(unittest.TestCase):
         self.assertEqual(self.decide(s, w, fingers=self.fingers_at(s, b, .8)).type1, 'pre_retreat')
 
 
+class SwitchingV31(unittest.TestCase):
+    """Bands.switching 'v3.1': v3 plus latent progress (reached / converged advance with a latch, a watchdog
+    back-off, the settled gripped lift). d is fed as RuleSubgoaler.progress does, one block late."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.env, cls.scene = env_and_scene()
+        cls.s = replace(cls.scene, bands=Bands(switching='v3.1'))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.env.close()
+
+    def step(self, world, memory, d=None, wrist=HIGH, fingers=None):
+        memory.reach_d = d
+        return classify(world.rows(), qpos_with(self.s, wrist, fingers), self.s, memory)[0]
+
+    def fingers_at(self, b, c):
+        o = np.asarray(self.s.profiles[b]['open'], float)
+        cl = np.asarray(self.s.fingers(b, 'pre_lift'), float)
+        out = o.copy()
+        f = self.s.finger_flex
+        out[f] = o[f]+c*(cl[f]-o[f])
+        return out
+
+    def test_reached_advances_and_latches_until_the_state_test_catches_up(self):
+        w, m = World(self.s), Memory()
+        b = self.s.order[0]
+        self.assertEqual(self.step(w, m).type1, 'pre_descend')
+        self.assertEqual(self.step(w, m, d=.5).type1, 'pre_descend')            # far: no advance
+        d = self.step(w, m, d=.01)                                               # reached
+        self.assertEqual((d.type1, d.box1), ('pre_close', b))
+        self.assertTrue(d.rule.endswith(':reached'))
+        d = self.step(w, m, d=.6)                                                # state test still one behind
+        self.assertEqual((d.type1, d.rule.split(':')[-1]), ('pre_close', 'latched'))
+        above = np.r_[w.pos[b, :2], self.s.clearance(b, 0.)]-self.s.offset(b)     # state test catches up
+        d = self.step(w, m, d=.3, wrist=above)
+        self.assertEqual(d.type1, 'pre_close')
+        self.assertIsNone(m.latch)
+
+    def test_converged_advances_but_far_and_stuck_backs_off(self):
+        w, m = World(self.s), Memory()
+        b = self.s.order[0]
+        self.step(w, m)
+        out = [self.step(w, m, d=.10) for _ in range(5)]                           # no progress, close enough
+        self.assertEqual(out[-1].type1, 'pre_close')
+        self.assertTrue(any(o.rule.endswith(':converged') for o in out))
+        w2, m2 = World(self.s), Memory()
+        at = w2.pos[b]-self.s.box_offset(b, 'pre_close')                           # at the grasp pose, open
+        out = [self.step(w2, m2, d=None if i == 0 else .4, wrist=at) for i in range(18)]
+        self.assertEqual(out[0].type1, 'pre_lift')
+        backs = [o for o in out if o.rule.endswith(':backoff')]
+        self.assertTrue(backs and backs[0].type1 == 'pre_close')
+        o = self.step(w2, m2, d=.4, wrist=at)                                      # held against pre_lift
+        self.assertEqual(o.type1, 'pre_close')
+        o = self.step(w2, m2, d=.01, wrist=at)                                     # back-off target reached
+        self.assertEqual(o.type1, 'pre_lift')
+
+    def test_gripped_box_lifts_once_the_fingers_settle(self):
+        w = World(self.s)
+        b = self.s.order[0]
+        w.grip(b)                                                                  # gripped, resting on the table
+        at = w.pos[b]-self.s.box_offset(b, 'pre_close')
+        f = self.fingers_at(b, .6)
+        m = Memory()
+        self.assertEqual(self.step(w, m, wrist=at, fingers=f).type1, 'pre_lift')
+        d = self.step(w, m, d=0., wrist=at, fingers=f)                             # same fingers: settled
+        self.assertEqual((d.type1, d.rule), ('pre_transport', 'settled'))
+        v3 = replace(self.scene, bands=Bands(switching='v3'))
+        m3 = Memory()
+        for _ in range(3):
+            r = classify(w.rows(), qpos_with(v3, at, f), v3, m3)[0]
+        self.assertEqual(r.type1, 'pre_lift')                                      # v3: stuck below 0.85
+
+    def test_release_only_on_converged(self):
+        s, w = self.s, World(self.s)
+        a, b = s.order[0], s.order[1]
+        w.to_zone(a)
+        w.grip(b, lifted_to=w.size[a, 2]+w.size[b, 2]/2+.03)                       # 3 cm above the base, over it
+        w.pos[b, :2] = w.pos[a, :2]
+        m = Memory()
+        f = self.fingers_at(b, 1.)
+        self.assertEqual(self.step(w, m, fingers=f).type1, 'pre_release')
+        self.assertEqual(self.step(w, m, d=.01, fingers=f).type1, 'pre_release')  # reached does not release
+        out = [self.step(w, m, d=.01, fingers=f) for _ in range(4)]               # converged does
+        self.assertEqual(out[-1].type1, 'pre_retreat')
+
+
 class RestQuat(unittest.TestCase):
     def test_snaps_the_most_vertical_axis_by_the_smallest_rotation(self):
         rng = np.random.default_rng(0)
